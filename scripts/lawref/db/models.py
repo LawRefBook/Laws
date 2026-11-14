@@ -124,4 +124,30 @@ class Relationship(BaseModel):
         Relationship.insert(source_id=source.id, target_id=target.id, type=type, date=date).on_conflict_ignore().execute()
 
 
+class Citation(BaseModel):
+    """条文引用：source 正文里的一个条号指向 target 的哪一条，每次 update 重新生成。
+
+    line 是条号所在的段落号，seq 是它在这一段里从 0 数起的第几个条号（段落开头自己的条号也数在内），
+    分段和数法见 citations.py，和 App 一致。article 是条号，sub 是「之一」的一，没有是 0。
+    target_id 为空是引用自己的另一条。引用别的法规时指向 source 施行时已公布的最新版本；
+    库里没有那时的版本、只能指向之后的版本时 approx 为 1，条号可能已经变了（案例没有日期，也算）。
+    DLC 数据库里 target 可以是本体数据库的法规，和 implements 一样。
+    """
+    source_id = peewee.UUIDField()
+    line = peewee.IntegerField()
+    seq = peewee.IntegerField()
+    target_id = peewee.UUIDField(null=True)
+    article = peewee.IntegerField()
+    sub = peewee.IntegerField(default=0)
+    approx = peewee.IntegerField(default=0)
+
+    class Meta:
+        primary_key = peewee.CompositeKey("source_id", "line", "seq")
+        without_rowid = True
+
+
+# 查「谁引用了这一条」用。引用自己的占多数，target_id 为空，不进索引（按 source_id 查，走主键）
+Citation.add_index(Citation.index(Citation.target_id, Citation.article, where=peewee.SQL("target_id IS NOT NULL")))
+
+
 # 部门规章目录的顺序：国家规章库的部门列表（国务院机构序列），目录名按仓库里的写法

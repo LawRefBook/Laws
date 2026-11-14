@@ -2,10 +2,10 @@
 import sqlite3
 from pathlib import Path
 
-from lawref.db.models import Category, Law, Relationship, database
+from lawref.db.models import Category, Citation, Law, Relationship, database
 from lawref.repo import pack_files
 
-TABLES = [Category, Law, Relationship]
+TABLES = [Category, Law, Relationship, Citation]
 
 # 后来加的列。create_tables 不会给已有的表加列，旧数据库在这里补上
 ADDED_COLUMNS = {
@@ -91,9 +91,9 @@ class Database:
                 Category(id=id, name=name, folder=folder)
                 for id, name, folder in conn.execute('SELECT id, name, folder FROM category'))}
             laws = [Law(id=id, name=name, level=level, publish=publish, valid_from=valid_from,
-                        order=order, category_id=category_id)
-                    for id, name, level, publish, valid_from, order, category_id in conn.execute(
-                        'SELECT id, name, level, publish, valid_from, "order", category_id FROM law')]
+                        order=order, category_id=category_id, filename=filename, subtitle=subtitle)
+                    for id, name, level, publish, valid_from, order, category_id, filename, subtitle in conn.execute(
+                        'SELECT id, name, level, publish, valid_from, "order", category_id, filename, subtitle FROM law')]
         finally:
             conn.close()
         return laws, categories
@@ -103,13 +103,13 @@ class Database:
     def law_files(self) -> list[Path]:
         return pack_files(self.lookup_path)
 
-    def resolve(self, law: Law, categories: dict) -> Path | None:
-        """记录对应的文件，找不到返回 None。"""
+    def resolve(self, law: Law, categories: dict, root: Path | None = None) -> Path | None:
+        """记录对应的文件，找不到返回 None。root 默认是本库的目录，找本体的法规时传本体的目录。"""
         category = categories.get(law.category_id)
         if category is None:
             return None
         for stem in law.stems():
-            path = self.lookup_path / category.folder / f"{stem}.md"
+            path = (root or self.lookup_path) / category.folder / f"{stem}.md"
             if path.exists():
                 return path
         return None

@@ -15,7 +15,8 @@ from lawref.db.analysis import (
     extract_implemented_law_names,
     get_law_level_by_folder,
 )
-from lawref.db.models import FOREVER, UNKNOWN_EXPIRY, Category, Law, LawFlag, Relationship
+from lawref.db.citations import LawRef, Resolver
+from lawref.db.models import FOREVER, UNKNOWN_EXPIRY, Category, Citation, Law, LawFlag, Relationship
 from lawref.db.store import Database
 from lawref.document import split_stem
 
@@ -51,6 +52,8 @@ def update(db: Database) -> dict[str, int]:
         count["flags"] = update_flags(db)
         for type in Relationship.TYPES:
             count[type] = Relationship.select().where(Relationship.type == type).count()
+        # 引用别的法规时按日期找版本，放在日期都算好之后
+        count["citations"] = update_citations(db)
     return count
 
 
@@ -372,3 +375,49 @@ def update_implementations(db: Database):
                 relate(law, version_at(name, date))
             elif name in parts and parts[name][0].level in levels:
                 relate(law, parts[name][0])
+
+
+def citation_resolver(db: Database) -> tuple[Resolver, list[tuple[LawRef, Path]]]:
+    """解析条文引用用的 Resolver，以及本库里要解析的法规和文件。DLC 可以引用本体的法规。"""
+    base_laws, base_categories = db.base_laws()
+    own_categories = {c.id: c for c in Category.select()}
+    base_root = db.base_sqlite_file.parent if db.base_sqlite_file else None
+
+    paths: dict = {}
+    refs: list[LawRef] = []
+    sources: list[tuple[LawRef, Path]] = []
+    for laws, categories, root, own in ((list(Law.select()), own_categories, None, True),
+                                        (base_laws, base_categories, base_root, False)):
+        for law in laws:
+            path = db.resolve(law, categories, root)
+            if path is None:
+                continue
+            category = categories[law.category_id]
+            code = category.name if law.name.startswith(f"{category.name} ") else ""
+            ref = LawRef(law.id, law.name, law.level, law.valid_from or law.publish, law.publish, code,
+                         law.order if law.order is not None else 1 << 30)
+            refs.append(ref)
+            paths[law.id] = path
+            if own:
+                sources.append((ref, path))
+
+    def read(ref: LawRef) -> str | None:
+        path = paths.get(ref.id)
+        return path.read_text(encoding="utf-8") if path else None
+
+    return Resolver(refs, read), sources
+
+
+def update_citations(db: Database) -> int:
+    """重建条文引用，返回条数。"""
+    resolver, sources = citation_resolver(db)
+    Citation.delete().execute()
+    rows = []
+    for source, path in sources:
+        for c in resolver.resolve(source, path.read_text(encoding="utf-8")):
+            rows.append((source.id, c.line, c.seq, c.target_id, c.article, c.sub, int(c.approx)))
+    fields = [Citation.source_id, Citation.line, Citation.seq, Citation.target_id, Citation.article, Citation.sub,
+              Citation.approx]
+    for start in range(0, len(rows), 500):
+        Citation.insert_many(rows[start:start + 500], fields=fields).execute()
+    return len(rows)

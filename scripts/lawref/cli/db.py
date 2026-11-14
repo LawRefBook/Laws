@@ -48,6 +48,7 @@ def update(databases):
         click.echo(f"Expiry restored: {count['restored']}")
         click.echo(f"Flags updated: {count['flags']}")
         click.echo("Relationships: " + ", ".join(f"{type} {count[type]}" for type in Relationship.TYPES))
+        click.echo(f"Citations: {count['citations']}")
         click.echo(f"Missing file: {count['missing']}")
         click.echo(f"File not indexed: {count['unindexed']}")
 
