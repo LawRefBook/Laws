@@ -29,11 +29,12 @@ draft: true
 
 ### 自动抓取
 
-支持从 [国家法律法规数据库](https://flk.npc.gov.cn)、[国家规章库](https://www.gov.cn/zhengce/xxgk/gjgzk/) 和 [维基文库](https://zh.wikisource.org) 抓取。
+支持从 [国家法律法规数据库](https://flk.npc.gov.cn)、[国家行政法规库](https://xzfg.moj.gov.cn)、[国家规章库](https://www.gov.cn/zhengce/xxgk/gjgzk/) 和 [维基文库](https://zh.wikisource.org) 抓取。
 
  - `laws download-all`（下载尚未收录的法律、行政法规和司法解释，`--limit N` 限制数量）
  - `laws download <名称>`（按名称下载）
  - `laws download-dlc <地区>`（下载地方性法规）
+ - `laws download-xzfg [名称]`（从国家行政法规库下载行政法规，`--history` 连同历史沿革里的旧版本）
  - `laws download-gz [部门]`（从国家规章库下载部门规章）
  - `laws organize`（列出整理计划；确认后加 `--apply` 移入仓库。仓库里已有的文件不会被覆盖，有变化的会生成 diff）
  - `laws db update`

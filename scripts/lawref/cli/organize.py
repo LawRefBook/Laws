@@ -5,9 +5,9 @@ from lawref.organize import organize as organize_out
 
 @click.command()
 @click.option("--apply", "apply_", is_flag=True, help="实际移动文件；不加只列出计划")
-@click.option("--force", is_flag=True, help="疑似已收录、lint 有 error 的也移入")
+@click.option("--force", is_flag=True, help="头部判断不出是否已收录的、lint 有 error 的也移入")
 def organize(apply_: bool, force: bool):
-    """把 __cache__/out/ 里的新法规移入仓库，已有的文件不覆盖。"""
+    """把 __cache__/out/ 里的新法规移入仓库，按头部信息区分旧版本、新版本和已收录的，已有的文件不覆盖。"""
     report, moved = organize_out(apply=apply_, force=force)
     for title, items in report.items():
         if items:

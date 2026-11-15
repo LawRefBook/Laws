@@ -163,6 +163,7 @@ def download_by_name():
 # download-list 的数据源
 PROVIDERS = [
     Option("国家法律法规数据库", "flk", "只下载标题完全一致、尚未收录的"),
+    Option("国家行政法规库", "xzfg", "只有现行有效的行政法规，只下载标题完全一致、尚未收录的"),
     Option("维基文库", "wikisource", "同名的各个版本都下载"),
 ]
 
@@ -197,6 +198,14 @@ def download_dlc():
 def download_rules():
     department = prompt.text("部门名称，与国家规章库一致，如 教育部、国家市场监督管理总局；留空下载全部部门")
     laws("download-gz", *([department] if department else []), "--limit", ask_limit())
+
+
+def download_regulations():
+    name = prompt.text("法规名称，如 审计法实施条例；留空下载全部尚未收录的")
+    args = ["download-xzfg", *([name] if name else [])]
+    if prompt.confirm("历史沿革里的旧版本也一起下载？", default=False):
+        args.append("--history")
+    laws(*args, "--limit", ask_limit())
 
 
 def download_state_council_decisions():
@@ -382,11 +391,14 @@ MENU = Menu("LawRefBook 数据工具", [
         Menu("法律、行政法规、司法解释", description="国家法律法规数据库 flk.npc.gov.cn", items=[
             Action("下载尚未收录的", download_all, "laws download-all --limit N"),
             Action("按名称下载", download_by_name, "laws download <名称>"),
-            Action("按名单下载", download_list, "laws download-list <名单文件> --provider flk|wikisource"),
+            Action("按名单下载", download_list, "laws download-list <名单文件> --provider flk|xzfg|wikisource"),
             Action("下载正文提到但没有收录的", download_missing, "laws report missing，再 laws download-list"),
         ]),
         Menu("地方性法规", description="国家法律法规数据库，按地区写进 DLC", items=[
             Action("按地区下载", download_dlc, "laws download-dlc <地区…> --limit N"),
+        ]),
+        Menu("行政法规", description="国家行政法规库 xzfg.moj.gov.cn，带历史版本", items=[
+            Action("下载尚未收录的或按名称下载", download_regulations, "laws download-xzfg [名称] [--history] --limit N"),
         ]),
         Menu("部门规章", description="国家规章库 www.gov.cn", items=[
             Action("按部门下载", download_rules, "laws download-gz [部门] --limit N"),

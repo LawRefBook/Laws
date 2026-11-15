@@ -25,11 +25,13 @@ from lawref.fetch.pipeline import (
     write_output,
 )
 from lawref.fetch.sources import (
+    AdministrativeRegulationDatabaseProvider,
     FlkQuery,
     GovRegulationDatabaseProvider,
     NationalLawDatabaseProvider,
     WikisourceProvider,
     flk,
+    xzfg,
 )
 from lawref.parse import ParseError, parse_file
 from lawref.parse.content import build
@@ -136,9 +138,49 @@ async def download_gz(department: str, limit: int, jobs: int):
 
 
 @click.command()
+@click.argument("name", required=False, default="")
+@click.option("--history", is_flag=True, help="历史沿革里的旧版本也下载")
+@limit_option
+@async_command
+async def download_xzfg(name: str, history: bool, limit: int, jobs: int):
+    """从国家行政法规库下载行政法规，如「审计法实施条例」；不传名称时下载全部尚未收录的。
+
+    传名称时只下载标题完全一致的。加 --history 时只跳过同名同日期的文件已经存在的版本，
+    理由同 download-versions。
+    """
+    p = AdministrativeRegulationDatabaseProvider()
+
+    async def pages(page_num: int) -> Page:
+        if not name:
+            return await p.search(page_num, history)
+        page = await p.search_title(name, page_num, history)
+        return Page(total=page.total, items=[i for i in page.items if title_key(i.title) == title_key(name)])
+
+    click.echo(f"Downloading {limit if limit > 0 else 'all'}: {name or '全部行政法规'}" + ("（含历史版本）" if history else ""))
+    if not history:
+        finish(await run_pages(p, pages, limit, jobs=jobs))
+        return
+    existing = {f.name for f in itertools.chain(law_files(include_dlc=True), OUT_DIR.rglob("*.md"))}
+    items: dict[str, LawItem] = {}
+    for page_num in itertools.count(1):
+        page = await pages(page_num)
+        # 标题检索筛掉不同名的以后可能一部不剩，按总数判断有没有下一页
+        if not page.items and (not name or page_num * xzfg.PAGE_SIZE >= page.total):
+            break
+        items |= {i.id: i for i in page.items if not should_ignore(i.title) and item_filename(i) not in existing}
+        if 0 < limit <= len(items):
+            break
+    pending = list(items.values())[:limit] if limit > 0 else list(items.values())
+    if not pending:
+        click.echo("没有要下载的版本")
+        return
+    finish(await run(p, pending, jobs=jobs))
+
+
+@click.command()
 @click.argument("names_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--provider", type=click.Choice(["flk", "wikisource"]), default="flk", show_default=True,
-              help="flk：国家法律法规数据库；wikisource：维基文库，同名的各个版本都下载")
+@click.option("--provider", type=click.Choice(["flk", "xzfg", "wikisource"]), default="flk", show_default=True,
+              help="flk：国家法律法规数据库；xzfg：国家行政法规库；wikisource：维基文库，同名的各个版本都下载")
 @click.option("--delay", type=float, default=1.0, show_default=True, help="每次搜索之间等几秒，避免被限流")
 @async_command
 async def download_list(names_file: Path, provider: str, delay: float, jobs: int):
@@ -147,6 +189,9 @@ async def download_list(names_file: Path, provider: str, delay: float, jobs: int
     if provider == "flk":
         p = NationalLawDatabaseProvider()
         search = functools.partial(_search_flk, p, delay=delay)
+    elif provider == "xzfg":
+        p = AdministrativeRegulationDatabaseProvider()
+        search = functools.partial(_search_xzfg, p)
     else:
         p = WikisourceProvider()
         search = p.versions
@@ -181,6 +226,10 @@ async def _search_flk(p: NationalLawDatabaseProvider, name: str, delay: float) -
         query = FlkQuery(categories=(), validity=flk.ALL_VALIDITY, keyword=name, search_type=flk.TITLE_SEARCH)
         matched = [i for i in (await p.search(query, page_size=50)).items if title_key(i.title) == title_key(name)]
     return matched
+
+
+async def _search_xzfg(p: AdministrativeRegulationDatabaseProvider, name: str) -> list[LawItem]:
+    return [i for i in (await p.search_title(name)).items if title_key(i.title) == title_key(name)]
 
 
 @click.command()
@@ -268,5 +317,5 @@ def parse_file_command(path: Path, folder: str, title: str | None, publish: str 
     click.echo("运行 `laws organize` 查看并移入仓库；刑法、民法典需要手动移入")
 
 
-COMMANDS = [download, download_all, download_dlc, download_gz, download_list, download_versions, download_url,
+COMMANDS = [download, download_all, download_dlc, download_gz, download_xzfg, download_list, download_versions, download_url,
             download_wikisource, parse_file_command]

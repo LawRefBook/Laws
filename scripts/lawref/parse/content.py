@@ -93,16 +93,19 @@ def _is_heading(line: str) -> bool:
 
 
 def drop_unmarked_toc(lines: list[str]) -> list[str]:
-    """没有「目录」二字的目录：第一条之前同一个章节标题出现两次，中间全是标题行。"""
+    """没有「目录」二字的目录：第一条之前同一个章节标题出现两次，中间全是标题行。
+
+    目录末尾可能还列着附件：「附件一 辅助指挥、联络的符号和信号」。
+    """
     first_article = next((j for j, line in enumerate(lines) if re.match(r"^第[一1]条", norm(line))), len(lines))
     for i in range(first_article):
         if not _is_heading(lines[i]):
             continue
         key = _toc_key(lines[i])
         for j in range(i + 1, first_article):
-            if not _is_heading(lines[j]):
+            if not _is_heading(lines[j]) and not _is_toc_entry(lines[j]):
                 break
-            if _toc_key(lines[j]) == key:
+            if _is_heading(lines[j]) and _toc_key(lines[j]) == key:
                 return lines[:i] + lines[j:]
         return lines
     return lines

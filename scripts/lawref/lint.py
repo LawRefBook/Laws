@@ -13,6 +13,7 @@ from pathlib import Path
 from lawref.dates import to_cn
 from lawref.document import INFO_END, split_stem
 from lawref.numerals import cn_to_int
+from lawref.parse.table import TABLE_END, TABLE_START
 from lawref.paths import ROOT
 from lawref.repo import law_files, pack_files
 from lawref.text import fix_private_use, norm
@@ -120,6 +121,11 @@ def lint_text(path: Path, text: str) -> list[Problem]:
         if a and "之" not in line.split()[0]:
             articles.append((n, cn_to_int(a.group(1)), line))
 
+    for n, rule, content, error in lint_tables(lines):
+        add(n, rule, content, error)
+    for i in inverted_sections(lines):
+        add(i + 1, "section-above-chapter", lines[i].strip())
+
     # 目录漏进正文：同一个标题出现两次，第一次后面紧跟的还是标题
     seen = {}
     for n, title in headings:
@@ -136,6 +142,178 @@ def lint_text(path: Path, text: str) -> list[Problem]:
             elif b != a + 1:
                 add(n, "article-gap", f"{a} -> {b}: {line}", error=False)
     return problems
+
+
+# ---------- 表格 ----------
+
+# 「|-----|-----|」，全是空格的「| | |」是表格里的空行（表单的填写栏），不算
+TABLE_SEPARATOR = re.compile(r"^\|(?:\s*:?-+:?\s*\|)+$")
+# 超过这么多列手机上基本没法看，多半是嵌套表格被拆成了一行
+WIDE_TABLE = 12
+
+
+@dataclass
+class Table:
+    start: int  # <!-- TABLE --> 所在行，从 0 数
+    end: int | None  # <!-- TABLE END --> 所在行，没有结束标记时为 None
+    rows: list[tuple[int, list[str]]]  # 各行（不含分隔行）所在的行号和格子
+
+
+def table_cells(line: str) -> list[str]:
+    """和 App 一样按「|」拆格子：「| 甲  |乙  |」→ ["甲", "乙"]。"""
+    line = line.strip()
+    line = line[1:] if line.startswith("|") else line
+    line = line[:-1] if line.endswith("|") else line
+    return [cell.strip() for cell in line.split("|")]
+
+
+def find_tables(lines: list[str]) -> list[Table]:
+    tables = []
+    current = None
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if line.startswith(TABLE_START):
+            if current:
+                tables.append(current)
+            current = Table(i, None, [])
+        elif line.startswith(TABLE_END) and current:
+            current.end = i
+            tables.append(current)
+            current = None
+        elif current and line.startswith("|") and not TABLE_SEPARATOR.match(line):
+            current.rows.append((i, table_cells(line)))
+    if current:
+        tables.append(current)
+    return tables
+
+
+def flattened_row(table: Table, index: int) -> tuple[str, str] | None:
+    """以前网页里嵌套的表格会被拆进外层表格的一行：第一格是外层格子的全部文字，后面跟着内层的每一格，
+    比别的行都长。是这样的行时，返回外层格子自己的文字（内层文字之前、之后的部分）。"""
+    _, cells = table.rows[index]
+    others = [len(c) for k, (_, c) in enumerate(table.rows) if k != index]
+    inner = norm("".join(cells[1:]))
+    outer = norm(cells[0])
+    if len(cells) < 3 or not others or len(cells) <= max(others) or len(inner) < 4 or inner not in outer:
+        return None
+    # norm 去掉了空白，按保留的字找回原文里的位置
+    kept = [i for i, ch in enumerate(cells[0]) if norm(ch)]
+    a = outer.index(inner)
+    b = a + len(inner)
+    before = cells[0][:kept[a]].strip()
+    after = cells[0][kept[b - 1] + 1:].strip()
+    return before, after
+
+
+def lint_tables(lines: list[str]) -> list[tuple[int, str, str, bool]]:
+    """(行号, 规则, 内容, 是否 error)，行号从 1 数。"""
+    problems = []
+    for table in find_tables(lines):
+        head = lines[table.start].strip()
+        if table.end is None:
+            problems.append((table.start + 1, "table-unclosed", head, True))
+        if not any(any(c) for _, c in table.rows):
+            problems.append((table.start + 1, "table-empty", head, True))
+            continue
+        for k, (n, _) in enumerate(table.rows):
+            if flattened_row(table, k):
+                problems.append((n + 1, "table-nested", lines[n].strip(), True))
+        width = max(len(c) for _, c in table.rows)
+        if width > WIDE_TABLE:
+            problems.append((table.start + 1, "table-wide", f"{width} 列", False))
+        # 只有一格的是整行合并（分类标题这类），App 显示成通栏
+        ragged = [n for n, c in table.rows if len(c) not in (1, width)]
+        if ragged:
+            problems.append((ragged[0] + 1, "table-ragged", f"{len(ragged)} 行不是 {width} 列：{lines[ragged[0]].strip()}", False))
+    return problems
+
+
+def _row_line(cells: list[str]) -> str:
+    return "| " + "".join(f"{cell}  |" for cell in cells)
+
+
+def fix_tables(lines: list[str]) -> list[str]:
+    """删掉空表格，拆开被并进一行的嵌套表格（外层格子自己的文字放到表格前后），整行相同的格子合成一格。"""
+    replace: dict[int, list[str]] = {}
+    for table in find_tables(lines):
+        if table.end is None:
+            continue
+        if not any(any(c) for _, c in table.rows):
+            for i in range(table.start, table.end + 1):
+                replace[i] = []
+            # 表格前后各有一个空行，删掉一个，不留下连续的空行
+            if table.start > 0 and not lines[table.start - 1].strip():
+                replace[table.start - 1] = []
+            continue
+        before, after = [], []
+        dropped = set()
+        for k, (n, _) in enumerate(table.rows):
+            if (own := flattened_row(table, k)) is not None:
+                dropped.add(n)
+                before += [own[0], ""] if own[0] else []
+                after += ["", own[1]] if own[1] else []
+        rows = [(n, c) for n, c in table.rows if n not in dropped]
+        if not rows:
+            continue
+        width = max(len(c) for _, c in rows)
+        for n, cells in rows:
+            if width > 1 and len(cells) == width and cells[0] and len(set(cells)) == 1:
+                replace[n] = [_row_line(cells[:1])]
+        if dropped:
+            for i in range(table.start + 1, table.end):
+                if TABLE_SEPARATOR.match(lines[i].strip()) or i in dropped:
+                    replace[i] = []
+            first = rows[0][0]
+            replace[first] = [*replace.get(first, [lines[first]]), "|" + "-----|" * width]
+            replace[table.start] = [*before, lines[table.start]]
+            replace[table.end] = [lines[table.end], *after]
+    if not replace:
+        return lines
+    ret = []
+    for i, line in enumerate(lines):
+        ret.extend(replace.get(i, [line]))
+    return ret
+
+
+# ---------- 章节级别 ----------
+
+STRUCTURE_HEADING = re.compile(rf"^(#+) +第[{CN}0-9]+(编|分编|章|节)")
+
+
+def inverted_sections(lines: list[str]) -> list[int]:
+    """节的级别不低于所在的章（「### 第一章」下面是「## 第一节」）的行，从 0 数。
+
+    以前的数据里有，App 的目录和正文标题会把节排到章的外面。"""
+    ret = []
+    chapter = None
+    for i, line in enumerate(lines):
+        m = STRUCTURE_HEADING.match(line)
+        if not m:
+            continue
+        level, kind = len(m.group(1)), m.group(2)
+        if kind in ("编", "分编"):
+            chapter = None
+        elif kind == "章":
+            chapter = level
+        elif chapter is not None and level <= chapter:
+            ret.append(i)
+    return ret
+
+
+def fix_sections(lines: list[str]) -> list[str]:
+    """没有编、分编的文件，章节级别颠倒时统一成「## 第X章」「### 第X节」。有编的文件层级复杂，留给人工处理。"""
+    if not inverted_sections(lines):
+        return lines
+    kinds = [m.group(2) for line in lines if (m := STRUCTURE_HEADING.match(line))]
+    if "编" in kinds or "分编" in kinds:
+        return lines
+    ret = []
+    for line in lines:
+        m = STRUCTURE_HEADING.match(line)
+        if m and m.group(2) in ("章", "节"):
+            line = ("## " if m.group(2) == "章" else "### ") + line[len(m.group(1)):].lstrip()
+        ret.append(line)
+    return ret
 
 
 # ---------- 自动修复 ----------
@@ -179,9 +357,11 @@ def fix_header_line(line: str) -> list[str]:
 
 
 def fix_text(text: str) -> str:
-    """能按规则修好的格式问题：不可见字符、私用区字符、头部多出的括号、行尾悬空的「根据」、挤在一行的两条头部。"""
+    """能按规则修好的格式问题：不可见字符、私用区字符、头部多出的括号、行尾悬空的「根据」、挤在一行的两条头部，
+    以及 fix_tables 能修的表格问题、fix_sections 能修的章节级别。"""
     text = fix_private_use(REMOVABLE_CHAR.sub("", text))
-    lines = text.split("\n")
+    lines = fix_sections(fix_tables(text.split("\n")))
+    text = "\n".join(lines)
     first = next((i for i, line in enumerate(lines) if line.strip()), None)
     info = next((i for i, line in enumerate(lines) if line.strip().startswith(INFO_END)), None)
     if first is None or info is None or info <= first:

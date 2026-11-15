@@ -11,6 +11,7 @@ from docx.text.paragraph import Paragraph
 from lawref.dates import DATE_RE
 from lawref.numerals import CN_DIGITS, int_to_cn
 from lawref.parse.base import ParsedDocument
+from lawref.parse.table import table_lines
 from lawref.text import LINE_RE, clean, norm
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -173,6 +174,29 @@ def iter_blocks(parent: _Document | _Cell | _Row) -> Iterator[Paragraph | Table]
             yield Table(child, parent)
 
 
+def _cell_text(cell: _Cell) -> str:
+    """格子里各段用空格连起来，嵌套的表格不算（由 word_table_lines 写在后面）。"""
+    return clean(" ".join(paragraph_text(p) for p in cell.paragraphs))
+
+
+def word_table_lines(table: Table) -> list[str]:
+    """格式见 lawref.parse.table。row.cells 里合并的格子是同一个格子重复几次，正好每个位置都有内容。
+
+    嵌套的表格写在外层表格后面；只是用来包住嵌套表格的单格外层，文字写成普通段落。
+    """
+    rows = [list(row.cells) for row in table.rows]
+    cells = list({cell._tc: cell for row in rows for cell in row}.values())
+    nested = [inner for cell in cells for inner in cell.tables]
+    texts = [[_cell_text(cell) for cell in row] for row in rows]
+    if nested and len(cells) == 1:
+        lines = [texts[0][0]] if texts[0][0] else []
+    else:
+        lines = table_lines(texts)
+    for inner in nested:
+        lines.extend(word_table_lines(inner))
+    return lines
+
+
 def parse_word(document: _Document, title: str) -> ParsedDocument:
     """正文不含空行，开头重复的标题由 content.build 去掉。"""
     note = ""
@@ -180,22 +204,9 @@ def parse_word(document: _Document, title: str) -> ParsedDocument:
     in_note = False
     numbering = Numbering(document)
 
-    def write_row(row):
-        arr = ["| "]
-        for cell in row.cells:
-            text = " ".join([clean(paragraph_text(p)) for p in cell.paragraphs])
-            arr.append(f"{text}  |")
-        content.append("".join(arr))
-        return len(arr) - 1
-
     for block in iter_blocks(document):
         if isinstance(block, Table):
-            content.append("<!-- TABLE -->")
-            size = write_row(block.rows[0])
-            content.append("".join(["|"] + ["-----|"] * size))
-            for row in block.rows[1:]:
-                write_row(row)
-            content.append("<!-- TABLE END -->")
+            content.extend(word_table_lines(block))
             continue
 
         text = paragraph_text(block)

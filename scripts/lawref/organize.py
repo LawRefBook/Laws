@@ -1,30 +1,114 @@
-"""把抓取到 __cache__/out/ 的法规整理进仓库：定目录、去重、lint，已有的文件不覆盖。"""
+"""把抓取到 __cache__/out/ 的法规整理进仓库：定目录、按头部信息判断版本去重、lint，已有的文件不覆盖。"""
 import difflib
+import re
+from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 
 from lawref import lint
-from lawref.document import canonical_filename, split_filename
-from lawref.fetch.pipeline import law_dates
+from lawref.dates import SPACED_DATE_RE, iso_of
+from lawref.document import body_of, canonical_filename, header_lines, split_filename
 from lawref.paths import CACHE_DIR, DIFF_DIR, OUT_DIR, ROOT
 from lawref.repo import is_manual_law, law_files
 from lawref.text import short_title
 
 # 报告的各部分，按这个顺序列出
-SECTIONS = ("新增", "相同", "有变化", "疑似已收录", "lint 未通过", "无法确定目录", "跳过")
+SECTIONS = ("新增", "相同", "已收录", "有变化", "疑似已收录", "lint 未通过", "无法确定目录", "跳过")
 Report = dict[str, list[str]]
 
 
-def suspected_duplicate(f: Path, versions: dict[str, list[Path]]) -> Path | None:
-    """同名法规已有文件，而新文件的发布日期或头部最新日期已经出现在其中，多半是同一版本。"""
-    name, date = split_filename(canonical_filename(f.name))
-    new_dates = law_dates(f)
-    keys = {date} if date else set()
-    if new_dates:
-        keys.add(max(new_dates))
-    for existing in versions.get(name, []):
-        if keys & law_dates(existing):
-            return existing
-    return None
+# 头部信息里表示新版本的事件。「通过」「公布」「批准」「施行」是同一版本的不同环节，各来源记的日期不一样
+_REVISION = re.compile(r"修正|修订|修改")
+# 书名号里的「关于修改……的决定」不算
+_QUOTED = re.compile(r"《[^》]*》")
+_DATE = re.compile(SPACED_DATE_RE)
+# 文件名日期比头部最晚的日期还晚这么多天，就当头部漏了一次修改，文件名日期是那次修改。
+# 通过、批准到公布一般在两三个月内；仓库里有些头部只写到公布，文件名却是之后的修订日
+MISSING_REVISION_GAP = 180
+# 头部认定是同一版本时，两边文件名日期（通过日、公布日等）最多差这么多天，再远多半是有一边头部漏了修改
+SAME_VERSION_GAP = 60
+
+SAME, OLDER, NEWER, UNSURE = "同一版本", "旧版本", "新版本", "无法判断"
+
+
+@dataclass(frozen=True)
+class Version:
+    """一个文件对应法规的哪个版本，由头部信息推断。"""
+    path: Path
+    date: str | None          # 文件名里的日期
+    header: frozenset[str]    # 头部信息里的日期
+    revision: str | None      # 最近一次修正、修订的日期；没有时是最初的版本
+
+    @property
+    def dates(self) -> frozenset[str]:
+        return self.header | {self.date} if self.date else self.header
+
+
+def law_version(path: Path) -> Version:
+    header, revisions = set(), set()
+    for line in header_lines(path.read_text(encoding="utf-8")):
+        header |= {iso_of(m) for m in _DATE.finditer(line)}
+        unquoted = _QUOTED.sub("", line)
+        if _REVISION.search(unquoted):
+            # 「2010年12月4日公布 根据2011年1月8日……修订」这样一行写了两件事，修订是后面那个
+            dates = [iso_of(m) for m in _DATE.finditer(unquoted)] or [iso_of(m) for m in _DATE.finditer(line)]
+            if dates:
+                revisions.add(max(dates))
+    filename_date = split_filename(path.name)[1]
+    revision = max(revisions, default=None)
+    if filename_date and header and _days(max(header), filename_date) > MISSING_REVISION_GAP:
+        revision = filename_date
+    return Version(path, filename_date, frozenset(header), revision)
+
+
+def _precedes(a: Version, b: Version) -> bool:
+    """能证明 a 是比 b 更早的版本：b 有更晚的修改，而且 a 最近一次修改（没修改过时是 a 的日期）记在 b 的历史里，
+    或者早得多，不会是同一次修改记成了通过日和公布日。"""
+    if b.revision is None or not a.dates:
+        return False
+    if a.revision is None:
+        # 施行日可能比 b 的第一次修改还晚，只看 b 的历史里有没有 a
+        return bool(a.dates & b.dates) or _days(max(a.dates), b.revision) > MISSING_REVISION_GAP
+    if a.revision >= b.revision:
+        return False
+    return a.revision in b.dates or _days(a.revision, b.revision) > MISSING_REVISION_GAP
+
+
+def _days(a: str, b: str) -> int:
+    """a 到 b 的天数。"""
+    return (date.fromisoformat(b) - date.fromisoformat(a)).days
+
+
+def compare_versions(new: Version, old: Version) -> str:
+    """new 相对仓库里同名的 old 是哪个版本：SAME、OLDER、NEWER，头部对不上时 UNSURE。"""
+    if new.dates and old.dates and not new.dates & old.dates:
+        # 日期毫不沾边、前后又隔得远：同名的另一部法规，比如废止后重新制定的
+        if _days(max(old.dates), min(new.dates)) > MISSING_REVISION_GAP:
+            return NEWER
+        if _days(max(new.dates), min(old.dates)) > MISSING_REVISION_GAP:
+            return OLDER
+    if new.revision == old.revision:
+        if new.date and old.date and abs(_days(new.date, old.date)) > SAME_VERSION_GAP:
+            return UNSURE
+        return SAME
+    if _precedes(new, old):
+        return OLDER
+    if _precedes(old, new):
+        return NEWER
+    return UNSURE
+
+
+def _body_lines(path: Path) -> list[str]:
+    return [line.strip() for line in body_of(path.read_text(encoding="utf-8")).splitlines() if line.strip()]
+
+
+def _write_diff(old: Path, new: Path, rel: Path) -> Path:
+    diff_file = DIFF_DIR / rel.with_suffix(".diff")
+    diff_file.parent.mkdir(parents=True, exist_ok=True)
+    diff_file.write_text("".join(difflib.unified_diff(
+        old.read_text(encoding="utf-8").splitlines(True), new.read_text(encoding="utf-8").splitlines(True),
+        f"仓库/{old.relative_to(ROOT)}", f"抓取/{rel}")), encoding="utf-8")
+    return diff_file
 
 
 def organize_target(rel: Path, folders: dict[str, set[Path]]) -> tuple[Path | None, str]:
@@ -48,14 +132,22 @@ def organize_target(rel: Path, folders: dict[str, set[Path]]) -> tuple[Path | No
 def organize(apply: bool = False, force: bool = False) -> tuple[Report, int]:
     """列出 out/ 里每个文件的去向，apply 时移入仓库。返回 (报告, 移入的部数)。
 
-    仓库里已有、内容不同的不覆盖，diff 写到 __cache__/diff/；force 时疑似已收录、lint 有 error 的也移入。
+    同名法规已有文件时按头部信息判断版本：旧版本、新版本照常移入；同一版本的正文相同就丢掉，
+    不同就和同名文件一样写 diff 到 __cache__/diff/，不覆盖；头部对不上判断不了的列为疑似已收录。
+    force 时疑似已收录、lint 有 error 的也移入。
     """
     folders: dict[str, set[Path]] = {}
     for f in law_files():
         folders.setdefault(short_title(split_filename(f.name)[0]), set()).add(f.parent.relative_to(ROOT))
-    versions: dict[str, list[Path]] = {}
+    paths: dict[str, list[Path]] = {}
     for f in law_files(include_dlc=True):
-        versions.setdefault(short_title(split_filename(f.name)[0]), []).append(f)
+        paths.setdefault(short_title(split_filename(f.name)[0]), []).append(f)
+    versions: dict[str, list[Version]] = {}
+
+    def existing_versions(name: str) -> list[Version]:
+        if name not in versions:
+            versions[name] = [law_version(f) for f in paths.get(name, [])]
+        return versions[name]
 
     report: Report = {k: [] for k in SECTIONS}
     moved = 0
@@ -71,28 +163,43 @@ def organize(apply: bool = False, force: bool = False) -> tuple[Report, int]:
         shown = target.relative_to(ROOT)
 
         if target.exists():
-            old, new = target.read_text(encoding="utf-8"), f.read_text(encoding="utf-8")
-            if old.strip() == new.strip():
+            if target.read_text(encoding="utf-8").strip() == f.read_text(encoding="utf-8").strip():
                 report["相同"].append(str(shown))
                 if apply:
                     f.unlink()
                 continue
-            diff_file = DIFF_DIR / rel.with_suffix(".diff")
-            diff_file.parent.mkdir(parents=True, exist_ok=True)
-            diff_file.write_text("".join(difflib.unified_diff(
-                old.splitlines(True), new.splitlines(True), f"仓库/{shown}", f"抓取/{rel}")), encoding="utf-8")
+            diff_file = _write_diff(target, f, rel)
             report["有变化"].append(f"{shown}（diff：{diff_file.relative_to(CACHE_DIR.parent)}）")
             continue
 
-        if not force and (same := suspected_duplicate(f, versions)):
-            report["疑似已收录"].append(f"{rel}：日期与 {same.relative_to(ROOT)} 重合，确认是新版本后加 --force")
+        name = split_filename(target.name)[0]
+        new = law_version(f)
+        compared = [(compare_versions(new, old), old) for old in existing_versions(name)]
+        if same := next((old for result, old in compared if result == SAME), None):
+            old_shown = same.path.relative_to(ROOT)
+            if _body_lines(same.path) == _body_lines(f):
+                report["已收录"].append(f"{rel}：与 {old_shown} 是同一版本，正文相同")
+                if apply:
+                    f.unlink()
+            else:
+                diff_file = _write_diff(same.path, f, rel)
+                report["有变化"].append(
+                    f"{rel}：与 {old_shown} 是同一版本（diff：{diff_file.relative_to(CACHE_DIR.parent)}）")
+            continue
+        unsure = [old.path.relative_to(ROOT) for result, old in compared if result == UNSURE]
+        if unsure and not force:
+            report["疑似已收录"].append(
+                f"{rel}：头部判断不出与 {'、'.join(map(str, unsure))} 是否同一版本，确认后加 --force")
             continue
 
         errors = [p for p in lint.lint_file(f) if p.error]
         if errors and not force:
             report["lint 未通过"].append(f"{rel}：" + "；".join(f"{p.line} 行 {p.rule}" for p in errors[:3]))
             continue
-        report["新增"].append(str(shown))
+        older = any(result == OLDER for result, _ in compared)
+        report["新增"].append(f"{shown}（旧版本）" if older else str(shown))
+        # out/ 里同一部法规的其他文件也要和它比
+        versions[name].append(replace(new, path=target if apply else f))
         if apply:
             target.parent.mkdir(parents=True, exist_ok=True)
             f.rename(target)

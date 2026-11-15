@@ -1,4 +1,4 @@
-"""解析中国政府网（gov.cn）的规章网页。
+"""解析中国政府网（gov.cn）的规章网页、国家行政法规库（xzfg.moj.gov.cn）的正文页。
 
 和 Word 一样返回 ParsedDocument，再交给 content.build。
 """
@@ -9,10 +9,13 @@ import bs4
 
 from lawref.dates import DATE_RE
 from lawref.parse.base import ParsedDocument
+from lawref.parse.table import html_table_lines
 from lawref.text import clean, norm
 
-# 正文容器：gov.cn 文章页是 #UCAP-CONTENT
-_CONTAINERS = ["#UCAP-CONTENT", ".pages_content", ".article", "body"]
+# 正文容器：gov.cn 文章页是 #UCAP-CONTENT，国家行政法规库是 .law-chapter
+_CONTAINERS = ["#UCAP-CONTENT", ".pages_content", ".law-chapter", ".article", "body"]
+# 国家行政法规库的章节标题是 <h2>
+_BLOCKS = ["p", "table", "h1", "h2", "h3", "h4", "h5", "h6"]
 _NOTE = re.compile(rf"^[（(]\s*{DATE_RE}.*[）)]$")
 # 不以日期开头的题注：「（国家旅游局令第22号公布 …自2005年7月3日起施行）」「(中国银行业监督管理委员会令2007年第3号公布…)」
 _UNDATED_NOTE = re.compile(r"^[（(].*(?:公布|发布|印发|施行|实施|令第|修正|修订|通过).*[）)]$")
@@ -32,7 +35,7 @@ def parse_html(path: Path, title: str | None = None) -> ParsedDocument:
 
     note = ""
     content = []
-    for node in container.find_all(["p", "table"]):
+    for node in container.find_all(_BLOCKS):
         if node.find_parent("table"):
             continue
         # 有的页面用一个 <p> 包住全文，里面才是逐段的 <p>；外层的文字会和里面重复一遍
@@ -40,16 +43,7 @@ def parse_html(path: Path, title: str | None = None) -> ParsedDocument:
             continue
         if node.name == "table":
             # 附件表格，格式同 Word 原文
-            rows = node.find_all("tr")
-            if not rows:
-                continue
-            content.append("<!-- TABLE -->")
-            for i, tr in enumerate(rows):
-                cells = [clean(td.get_text("")) for td in tr.find_all(["td", "th"])]
-                content.append("| " + "  |".join(cells) + "  |")
-                if i == 0:
-                    content.append("|" + "-----|" * len(cells))
-            content.append("<!-- TABLE END -->")
+            content.extend(html_table_lines(node))
             continue
         line = clean(node.get_text(""))
         if not line:

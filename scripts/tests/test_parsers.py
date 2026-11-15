@@ -10,7 +10,7 @@ from lawref.document import canonical_filename
 from lawref.fetch.models import LawItem
 from lawref.fetch.pipeline import is_known, item_filename, should_ignore, with_effective_date
 from lawref.fetch.sources.gov import dated_note, dates_from_note
-from lawref.organize import organize_target, suspected_duplicate
+from lawref.organize import NEWER, SAME, compare_versions, law_version, organize_target
 from lawref.parse import parse_epub, parse_html, parse_word
 from lawref.parse.content import build, drop_announcement, drop_toc, normalize_heading, parse_note, render
 from lawref.paths import ROOT
@@ -72,6 +72,14 @@ class TocTest(unittest.TestCase):
     def test_unmarked_toc(self):
         lines = ["第一章 总则", "第二章 附则", "第一章 总 则", "第一条 内容", "第二章 附 则", "第二条 内容"]
         self.assertEqual(drop_toc(lines), lines[2:])
+
+    def test_unmarked_toc_with_appendix_entries(self):
+        lines = ["第一章 总则", "第二章 附则", "附件一 辅助指挥、联络的符号和信号(一)", "附件二 示意图",
+                 "第一章 总则", "第一条 内容", "第二章 附则", "第二条 内容"]
+        self.assertEqual(drop_toc(lines), lines[4:])
+        # 标题后面是正文句子的不是目录
+        body = ["第一章 总则", "为了某事，制定本规则。", "第一章 总则", "第一条 内容"]
+        self.assertEqual(drop_toc(body), body)
 
     def test_toc_in_parse(self):
         out = parse("某条例", "", ["目录", "第一章　总　　则", "第二章　附则", "第一章　总　　则", "第一条　内容", "第二章　附则", "第二条　内容"])
@@ -246,9 +254,8 @@ class MainTest(unittest.TestCase):
             same.write_text(old.read_text())
             revised = tmp / "out" / "长城保护条例(2026-01-30).md"
             revised.write_text("# 长城保护条例\n\n2006年10月11日 公布\n\n2026年1月30日 修订\n\n<!-- INFO END -->\n")
-            versions = {"长城保护条例": [old]}
-            self.assertEqual(suspected_duplicate(same, versions), old)
-            self.assertIsNone(suspected_duplicate(revised, versions))
+            self.assertEqual(compare_versions(law_version(same), law_version(old)), SAME)
+            self.assertEqual(compare_versions(law_version(revised), law_version(old)), NEWER)
 
     def test_with_effective_date(self):
         lines = ["# 某法", "2013年10月25日 修正", "<!-- INFO END -->", "第一条 内容"]
@@ -441,6 +448,66 @@ class GovRegulationTest(unittest.TestCase):
     def test_html_nested_paragraphs(self):
         _, _, content = self.html("<p><p>第一条 甲</p><p>第二条 乙</p></p>".replace("<p><p>", "<p><span>x</span><p>"))
         self.assertEqual(content, ["第一条 甲", "第二条 乙"])
+
+
+class TableTest(unittest.TestCase):
+    """三种原文的表格写成同一种格式，见 lawref.parse.table。"""
+
+    def html(self, body):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "content_1.htm"
+            path.write_text(f'<html><body><div id="UCAP-CONTENT">{body}</div></body></html>', encoding="utf-8")
+            return parse_html(path, "某办法")[2]
+
+    def test_html_spans_fill_grid(self):
+        content = self.html("""<p>第一条 内容</p><table>
+            <tr><th colspan="2">税目</th><th>税额</th></tr>
+            <tr><td rowspan="2">固体废物</td><td>煤矸石</td><td>5元</td></tr>
+            <tr><td>尾矿</td><td>15元</td></tr>
+            <tr><td colspan="3">二、噪声</td></tr></table>""")
+        self.assertEqual(content, [
+            "第一条 内容", "<!-- TABLE -->", "| 税目  |税目  |税额  |", "|-----|-----|-----|",
+            "| 固体废物  |煤矸石  |5元  |", "| 固体废物  |尾矿  |15元  |", "| 二、噪声  |", "<!-- TABLE END -->"])
+
+    def test_html_cell_breaks_and_pipe(self):
+        content = self.html("<table><tr><td>CAS号</td></tr><tr><td>1763-23-1<br/>307-35-7<p>a|b</p></td></tr></table>")
+        self.assertEqual(content[1:4], ["| CAS号  |", "|-----|", "| 1763-23-1 307-35-7 a｜b  |"])
+
+    def test_html_nested_table(self):
+        # 外层只是包住内层表格的一个格子，以前内层的文字全部并进外层的第一行
+        content = self.html("""<table><tr><td><p>附表 名录</p><table>
+            <tr><td>名称</td><td>学名</td></tr><tr><td>黑麦</td><td>Secale cereale L.</td></tr>
+            </table></td></tr></table>""")
+        self.assertEqual(content, ["附表 名录", "<!-- TABLE -->", "| 名称  |学名  |", "|-----|-----|",
+                                   "| 黑麦  |Secale cereale L.  |", "<!-- TABLE END -->"])
+
+    def test_html_empty_table_dropped(self):
+        self.assertEqual(self.html("<p>第一条 内容</p><table><tr><td> </td></tr></table>"), ["第一条 内容"])
+
+    def test_word_merged_cells(self):
+        document = Document()
+        table = document.add_table(rows=3, cols=3)
+        table.cell(0, 0).merge(table.cell(0, 1)).text = "税目"
+        table.cell(0, 2).text = "税额"
+        table.cell(1, 0).merge(table.cell(2, 0)).text = "固体废物"
+        table.cell(1, 1).text, table.cell(1, 2).text = "煤矸石", "5元"
+        table.cell(2, 1).text, table.cell(2, 2).text = "尾矿", "15元"
+        _, _, content = parse_word(document, "某办法")
+        self.assertEqual(content, [
+            "<!-- TABLE -->", "| 税目  |税目  |税额  |", "|-----|-----|-----|",
+            "| 固体废物  |煤矸石  |5元  |", "| 固体废物  |尾矿  |15元  |", "<!-- TABLE END -->"])
+
+    def test_word_nested_table(self):
+        document = Document()
+        outer = document.add_table(rows=1, cols=1)
+        cell = outer.cell(0, 0)
+        cell.paragraphs[0].text = "附表 名录"
+        inner = cell.add_table(rows=2, cols=2)
+        for (r, c), text in {(0, 0): "名称", (0, 1): "学名", (1, 0): "黑麦", (1, 1): "Secale cereale L."}.items():
+            inner.cell(r, c).text = text
+        _, _, content = parse_word(document, "某办法")
+        self.assertEqual(content, ["附表 名录", "<!-- TABLE -->", "| 名称  |学名  |", "|-----|-----|",
+                                   "| 黑麦  |Secale cereale L.  |", "<!-- TABLE END -->"])
 
 
 if __name__ == "__main__":

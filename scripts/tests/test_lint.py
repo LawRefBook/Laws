@@ -62,5 +62,63 @@ class FixTextTest(unittest.TestCase):
         self.assertEqual(fix_text(text), text)
 
 
+def table(*rows):
+    return "\n".join(["<!-- TABLE -->", rows[0], "|-----|-----|", *rows[1:], "<!-- TABLE END -->"])
+
+
+class TableTest(unittest.TestCase):
+
+    def rules(self, body):
+        return {p.rule: p.error for p in lint_text(Path("某条例.md"), doc("2000年1月1日 通过", body=body))}
+
+    def fixed(self, body):
+        return fix_text(doc("2000年1月1日 通过", body=body))
+
+    def test_empty_table_removed(self):
+        body = "第一条 内容\n\n<!-- TABLE -->\n| |\n|-----|\n<!-- TABLE END -->"
+        self.assertTrue(self.rules(body)["table-empty"])
+        self.assertEqual(self.fixed(body), doc("2000年1月1日 通过", body="第一条 内容"))
+
+    def test_flattened_nested_table(self):
+        # 外层格子的全部文字 + 内层的每一格挤在第一行；外层自己的文字放到表格前后
+        body = "第一条 内容\n\n" + table(
+            "| 附表 名称 学名 黑麦 Secale cereale L. 注：按学名排序 |名称 |学名 |黑麦 |Secale cereale L. |",
+            "| 名称 |学名 |", "| 黑麦 |Secale cereale L. |")
+        self.assertTrue(self.rules(body)["table-nested"])
+        want = "第一条 内容\n\n附表\n\n<!-- TABLE -->\n| 名称 |学名 |\n|-----|-----|\n| 黑麦 |Secale cereale L. |\n<!-- TABLE END -->\n\n注：按学名排序"
+        self.assertEqual(self.fixed(body), doc("2000年1月1日 通过", body=want))
+        self.assertNotIn("table-nested", self.rules(want))
+
+    def test_colspan_duplicate_is_not_nested(self):
+        body = table("| 办公场所 |办公场所 | | |", "| 通讯地址 | | | |")
+        self.assertNotIn("table-nested", self.rules(body))
+
+    def test_full_row_merged(self):
+        body = table("| 序号 |科目 |", "| （一）资产类 | （一）资产类 |", "| 1 |存款 |", "| | |")
+        # 空行是表单的填写栏，保留
+        self.assertEqual(self.fixed(body), doc("2000年1月1日 通过", body=table("| 序号 |科目 |", "| （一）资产类  |", "| 1 |存款 |", "| | |")))
+
+    def test_ragged_is_warning(self):
+        rules = self.rules(table("| 甲 |乙 |丙 |", "| 一、分类 |", "| 1 |2 |"))
+        self.assertFalse(rules["table-ragged"])
+
+
+class SectionLevelTest(unittest.TestCase):
+
+    def test_inverted_sections_fixed(self):
+        body = "### 第一章 总则\n\n第一条 内容\n\n### 第二章 办理\n\n## 第一节 一般规定\n\n第二条 内容"
+        rules = {p.rule for p in lint_text(Path("某条例.md"), doc("2000年1月1日 通过", body=body)) if p.error}
+        self.assertIn("section-above-chapter", rules)
+        want = "## 第一章 总则\n\n第一条 内容\n\n## 第二章 办理\n\n### 第一节 一般规定\n\n第二条 内容"
+        self.assertEqual(fix_text(doc("2000年1月1日 通过", body=body)), doc("2000年1月1日 通过", body=want))
+
+    def test_normal_levels_untouched(self):
+        # 合同法：总则、分则下面是章
+        body = "## 总则\n\n### 第一章 一般规定\n\n#### 第一节 内容\n\n第一条 内容\n\n## 第一编 某编\n\n### 第二章 某章\n\n第二条 内容"
+        text = doc("2000年1月1日 通过", body=body)
+        self.assertNotIn("section-above-chapter", {p.rule for p in lint_text(Path("某条例.md"), text)})
+        self.assertEqual(fix_text(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,13 @@ class GetJsonTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await net.get_json("POST", self.url, json={}), {"ok": True})
         self.assertEqual(self.calls, 3)
 
+    async def test_text_retries_without_marker(self):
+        # 被限流时的验证页里没有正常页面该有的内容
+        self.bad_times = 1
+        async with net.client():
+            self.assertEqual(await net.get_text("POST", self.url, marker='"ok"'), '{"ok": true}')
+        self.assertEqual(self.calls, 2)
+
     async def test_gives_up_as_network_error(self):
         self.bad_times = 100
         async with net.client():

@@ -117,6 +117,17 @@ async def get_json(method: str, url: str, **kwargs) -> Any:
     return await _request(method, url, _read_json, **kwargs)
 
 
+async def get_text(method: str, url: str, marker: str = "", **kwargs) -> str:
+    """网页的文字。marker 是正常页面里一定有的一段，没有时当作被限流的验证页，暂停后重试。"""
+    async def read(response: aiohttp.ClientResponse) -> str:
+        text = await response.text()
+        if marker not in text:
+            raise BadResponse(f"{response.url} 返回的页面不对：{text[:80]!r}")
+        return text
+
+    return await _request(method, url, read, **kwargs)
+
+
 async def download(url: str, path: Path, headers: dict | None = None) -> None:
     """下载到 path。先写临时文件，中断时不会留下半个文件被当成缓存。"""
     tmp = path.with_name(f"{path.name}.{id(asyncio.current_task())}.part")

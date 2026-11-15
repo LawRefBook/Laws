@@ -2,6 +2,7 @@
 
 和 Word 一样返回 ParsedDocument，再交给 content.build。
 """
+import copy
 import re
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -10,6 +11,7 @@ import bs4
 
 from lawref.dates import DATE_RE
 from lawref.parse.base import ParsedDocument
+from lawref.parse.table import cell_text, html_table_lines
 from lawref.text import NUMBER_RE, clean, is_traditional, to_simplified
 
 _BLOCKS = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "table"]
@@ -51,16 +53,16 @@ def _header_note(table: bs4.Tag) -> str:
     return " ".join(line for line in lines if re.match(rf"[（(]?{DATE_RE}", line))
 
 
+def _cell_text(td: bs4.Tag) -> str:
+    td = copy.copy(td)
+    for sup in td.find_all("sup"):
+        sup.decompose()
+    return cell_text(td)
+
+
 def _table_lines(table: bs4.Tag) -> list[str]:
-    """正文里的表格，格式同 Word 原文：「| 甲  |乙  |」，第一行后面是分隔行。"""
-    lines = ["<!-- TABLE -->"]
-    for i, tr in enumerate(table.find_all("tr")):
-        cells = [_text(td) for td in tr.find_all(["td", "th"])]
-        lines.append("| " + "".join(f"{c}  |" for c in cells))
-        if i == 0:
-            lines.append("|" + "-----|" * len(cells))
-    lines.append("<!-- TABLE END -->")
-    return lines
+    """正文里的表格，格式同 Word 原文，见 lawref.parse.table。"""
+    return html_table_lines(table, _cell_text)
 
 
 def _is_content(body: bs4.Tag) -> bool:
