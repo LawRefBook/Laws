@@ -1,8 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from lawref.organize import NEWER, OLDER, SAME, UNSURE, compare_versions, law_version
+from lawref import organize as organize_module
+from lawref.organize import NEWER, OLDER, SAME, UNSURE, compare_versions, law_version, organize
 
 
 class CompareVersionsTest(unittest.TestCase):
@@ -94,3 +96,72 @@ class CompareVersionsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OrganizeTest(unittest.TestCase):
+    """organize 整体：按 title_key 找仓库里的同名法规。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo, self.out = root / "repo", root / "out"
+        for name, value in [("ROOT", self.repo), ("OUT_DIR", self.out), ("CACHE_DIR", root),
+                            ("DIFF_DIR", root / "diff")]:
+            patcher = mock.patch.object(organize_module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(organize_module, "law_files",
+                                    lambda include_dlc=False: sorted(self.repo.rglob("*.md")))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, base: Path, rel: str, title: str, *header: str, body: str = "第一条 内容。"):
+        path = base / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {title}\n\n" + "\n\n".join(header) + f"\n\n<!-- INFO END -->\n\n{body}\n", encoding="utf-8")
+        return path
+
+    def test_same_version_with_other_brackets(self):
+        self.write(self.repo, "部门规章/某局/某董事(理事)管理办法(2025-04-22).md", "某董事(理事)管理办法",
+                   "2025年4月22日 某局令2025年第1号公布")
+        new = self.write(self.out, "部门规章/某局/某董事（理事）管理办法(2025-04-22).md", "某董事（理事）管理办法",
+                         "2025年3月31日 经某局局务会议审议通过", "2025年4月22日 某局令2025年第1号公布")
+        report, moved = organize(apply=True)
+        # 按仓库的写法找到了同名同日期的文件，头部不一样，写 diff，不覆盖也不新增
+        self.assertEqual((report["新增"], moved), ([], 0))
+        self.assertEqual(len(report["有变化"]), 1, report)
+        self.assertTrue(report["有变化"][0].startswith("部门规章/某局/某董事(理事)管理办法(2025-04-22).md（diff："))
+        self.assertTrue(new.exists())
+        self.assertEqual(len(list(self.repo.rglob("*.md"))), 1)
+
+    def test_same_version_same_body(self):
+        self.write(self.repo, "部门规章/某局/某董事(理事)管理办法(2025-04-22).md", "某董事(理事)管理办法",
+                   "2025年4月22日 某局令2025年第1号公布")
+        new = self.write(self.out, "部门规章/某局/某董事（理事）管理办法(2025-05-01).md", "某董事（理事）管理办法",
+                         "2025年4月22日 某局令2025年第1号公布")
+        report, moved = organize(apply=True)
+        self.assertEqual((report["新增"], moved), ([], 0))
+        self.assertEqual(len(report["已收录"]), 1, report)
+        self.assertFalse(new.exists())
+
+    def test_new_version_keeps_repo_spelling(self):
+        self.write(self.repo, "部门规章/某局/某董事(理事)管理办法(2013-11-18).md", "某董事(理事)管理办法",
+                   "2013年11月18日 某局令2013年第3号公布", body="第一条 旧的。")
+        self.write(self.out, "部门规章/某局/某董事（理事）管理办法(2025-04-22).md", "中华人民共和国某董事（理事）管理办法",
+                   "2025年4月22日 某局令2025年第1号公布", body="第一条 新的。")
+        report, moved = organize(apply=True)
+        self.assertEqual(moved, 1)
+        self.assertEqual(report["新增"], ["部门规章/某局/某董事(理事)管理办法(2025-04-22).md"
+                                          "（沿用仓库里的名称，原名 某董事（理事）管理办法(2025-04-22).md）"])
+        moved_file = self.repo / "部门规章/某局/某董事(理事)管理办法(2025-04-22).md"
+        # 标题只改括号，「中华人民共和国」留着
+        self.assertTrue(moved_file.read_text(encoding="utf-8").startswith("# 中华人民共和国某董事(理事)管理办法\n"))
+        self.assertFalse((self.repo / "部门规章/某局/某董事（理事）管理办法(2025-04-22).md").exists())
+        self.assertEqual(list(self.out.rglob("*.md")), [])
+
+    def test_unrelated_law_unchanged(self):
+        new = self.write(self.out, "部门规章/某局/另一办法(2025-01-01).md", "另一办法", "2025年1月1日 某局令第2号公布")
+        report, moved = organize(apply=False)
+        self.assertEqual((report["新增"], moved), (["部门规章/某局/另一办法(2025-01-01).md"], 0))
+        self.assertTrue(new.exists())

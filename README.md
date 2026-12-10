@@ -29,13 +29,14 @@ draft: true
 
 ### 自动抓取
 
-支持从 [国家法律法规数据库](https://flk.npc.gov.cn)、[国家行政法规库](https://xzfg.moj.gov.cn)、[国家规章库](https://www.gov.cn/zhengce/xxgk/gjgzk/) 和 [维基文库](https://zh.wikisource.org) 抓取。
+支持从 [国家法律法规数据库](https://flk.npc.gov.cn)、[国家行政法规库](https://xzfg.moj.gov.cn)、[国家规章库](https://www.gov.cn/zhengce/xxgk/gjgzk/)、[国务院公报](https://www.gov.cn/gongbao/) 和 [维基文库](https://zh.wikisource.org) 抓取。
 
  - `laws download-all`（下载尚未收录的法律、行政法规和司法解释，`--limit N` 限制数量）
  - `laws download <名称>`（按名称下载）
  - `laws download-dlc <地区>`（下载地方性法规）
  - `laws download-xzfg [名称]`（从国家行政法规库下载行政法规，`--history` 连同历史沿革里的旧版本）
  - `laws download-gz [部门]`（从国家规章库下载部门规章）
+ - `laws download-gongbao [期号]`（从国务院公报下载国务院令和部门令，期号写成 `2026-32`、`2026` 或目录页链接，不传时下载最新一期）
  - `laws organize`（列出整理计划；确认后加 `--apply` 移入仓库。仓库里已有的文件不会被覆盖，有变化的会生成 diff）
  - `laws db update`
  - 提交更改，并提 pr

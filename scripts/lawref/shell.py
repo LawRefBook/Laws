@@ -200,6 +200,11 @@ def download_rules():
     laws("download-gz", *([department] if department else []), "--limit", ask_limit())
 
 
+def download_gazette():
+    issues = prompt.text("期号，如 2026-32（某一期）、2026（一年的各期）或目录页链接，多个用空格分开；留空下载最新一期")
+    laws("download-gongbao", *issues.split(), "--limit", ask_limit())
+
+
 def download_regulations():
     name = prompt.text("法规名称，如 审计法实施条例；留空下载全部尚未收录的")
     args = ["download-xzfg", *([name] if name else [])]
@@ -402,6 +407,9 @@ MENU = Menu("LawRefBook 数据工具", [
         ]),
         Menu("部门规章", description="国家规章库 www.gov.cn", items=[
             Action("按部门下载", download_rules, "laws download-gz [部门] --limit N"),
+        ]),
+        Menu("国务院公报", description="www.gov.cn/gongbao，国务院令和部门令", items=[
+            Action("按期下载", download_gazette, "laws download-gongbao [期号…] --limit N"),
         ]),
         Menu("维基文库", description="zh.wikisource.org，历史版本、国务院的决定", items=[
             Action("国务院修改和废止行政法规的决定", download_state_council_decisions,

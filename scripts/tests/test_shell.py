@@ -92,6 +92,10 @@ class ShellTest(unittest.TestCase):
         self.assertEqual(calls, [("download-dlc", "北京", "上海", "--limit", "5")])
         self.assertIn("LawRefBook 数据工具 › 抓取 › 地方性法规", self.asked)
 
+    def test_gazette(self):
+        calls = self.play("抓取", "国务院公报", "按期下载", "2026-32  2026-31", "0", CANCEL, "← 返回", "退出")
+        self.assertEqual(calls, [("download-gongbao", "2026-32", "2026-31", "--limit", "0")])
+
     def test_stays_in_menu_after_action(self):
         calls = self.play("数据", "报告", "正文提到但没有收录的法律", "已失效但不知道被谁废止的法规", CANCEL, CANCEL, CANCEL)
         self.assertEqual(calls, [("report", "missing"), ("report", "expired")])

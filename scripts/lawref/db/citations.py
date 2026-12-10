@@ -273,7 +273,7 @@ class Citation:
 
 def normalize_name(name: str) -> str:
     """书名号里的名称 → 库里的写法。"""
-    return title_key(name).replace("(", "（").replace(")", "）")
+    return title_key(name)
 
 
 class Resolver:

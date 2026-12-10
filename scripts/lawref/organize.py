@@ -7,10 +7,10 @@ from pathlib import Path
 
 from lawref import lint
 from lawref.dates import SPACED_DATE_RE, iso_of
-from lawref.document import body_of, canonical_filename, header_lines, split_filename
+from lawref.document import body_of, canonical_filename, header_lines, law_filename, split_filename
 from lawref.paths import CACHE_DIR, DIFF_DIR, OUT_DIR, ROOT
 from lawref.repo import is_manual_law, law_files
-from lawref.text import short_title
+from lawref.text import title_key
 
 # 报告的各部分，按这个顺序列出
 SECTIONS = ("新增", "相同", "已收录", "有变化", "疑似已收录", "lint 未通过", "无法确定目录", "跳过")
@@ -119,7 +119,7 @@ def organize_target(rel: Path, folders: dict[str, set[Path]]) -> tuple[Path | No
         return ROOT / "DLC" / rel.parent / name, ""
     if top == "部门规章":
         return ROOT / rel.parent / name, ""
-    candidates = folders.get(split_filename(name)[0], set())
+    candidates = folders.get(title_key(split_filename(name)[0]), set())
     if len(candidates) == 1:
         return ROOT / next(iter(candidates)) / name, ""
     if len(candidates) > 1:
@@ -129,6 +129,32 @@ def organize_target(rel: Path, folders: dict[str, set[Path]]) -> tuple[Path | No
     return None, "新法规，需要手动选择目录"
 
 
+def existing_spelling(target: Path, existing: list[Path]) -> Path | None:
+    """仓库里同一部法规的名称写法和 target 不一样时（括号全角半角、空白），改用仓库里的写法，
+    数据库按名称把各个版本连成修订链。写法一样或仓库里没有时返回 None。"""
+    name, date = split_filename(target.name)
+    spellings = [split_filename(f.name)[0] for f in existing]
+    if not spellings or name in spellings:
+        return None
+    spelling = max(set(spellings), key=lambda s: (spellings.count(s), s))
+    return target.with_name(law_filename(spelling, date))
+
+
+def _retitled(text: str, spelling: str) -> str:
+    """第一行 # 标题里的括号改成和仓库里的名称 spelling 一样的全角或半角。
+
+    标题保留「中华人民共和国」等文件名里省掉的部分，所以只改括号，不整个换掉。
+    """
+    first, sep, rest = text.partition("\n")
+    if not first.startswith("# "):
+        return text
+    if "(" in spelling and "（" not in spelling:
+        first = first.replace("（", "(").replace("）", ")")
+    elif "（" in spelling and "(" not in spelling:
+        first = first.replace("(", "（").replace(")", "）")
+    return f"{first}{sep}{rest}"
+
+
 def organize(apply: bool = False, force: bool = False) -> tuple[Report, int]:
     """列出 out/ 里每个文件的去向，apply 时移入仓库。返回 (报告, 移入的部数)。
 
@@ -136,18 +162,19 @@ def organize(apply: bool = False, force: bool = False) -> tuple[Report, int]:
     不同就和同名文件一样写 diff 到 __cache__/diff/，不覆盖；头部对不上判断不了的列为疑似已收录。
     force 时疑似已收录、lint 有 error 的也移入。
     """
+    # 按 title_key 找同名法规：「董事(理事)」和「董事（理事）」是同一部
     folders: dict[str, set[Path]] = {}
     for f in law_files():
-        folders.setdefault(short_title(split_filename(f.name)[0]), set()).add(f.parent.relative_to(ROOT))
+        folders.setdefault(title_key(split_filename(f.name)[0]), set()).add(f.parent.relative_to(ROOT))
     paths: dict[str, list[Path]] = {}
     for f in law_files(include_dlc=True):
-        paths.setdefault(short_title(split_filename(f.name)[0]), []).append(f)
+        paths.setdefault(title_key(split_filename(f.name)[0]), []).append(f)
     versions: dict[str, list[Version]] = {}
 
-    def existing_versions(name: str) -> list[Version]:
-        if name not in versions:
-            versions[name] = [law_version(f) for f in paths.get(name, [])]
-        return versions[name]
+    def existing_versions(key: str) -> list[Version]:
+        if key not in versions:
+            versions[key] = [law_version(f) for f in paths.get(key, [])]
+        return versions[key]
 
     report: Report = {k: [] for k in SECTIONS}
     moved = 0
@@ -160,6 +187,9 @@ def organize(apply: bool = False, force: bool = False) -> tuple[Report, int]:
         if target is None:
             report["无法确定目录"].append(f"{rel}：{reason}")
             continue
+        key = title_key(split_filename(target.name)[0])
+        renamed = existing_spelling(target, paths.get(key, []))
+        target = renamed or target
         shown = target.relative_to(ROOT)
 
         if target.exists():
@@ -172,9 +202,8 @@ def organize(apply: bool = False, force: bool = False) -> tuple[Report, int]:
             report["有变化"].append(f"{shown}（diff：{diff_file.relative_to(CACHE_DIR.parent)}）")
             continue
 
-        name = split_filename(target.name)[0]
         new = law_version(f)
-        compared = [(compare_versions(new, old), old) for old in existing_versions(name)]
+        compared = [(compare_versions(new, old), old) for old in existing_versions(key)]
         if same := next((old for result, old in compared if result == SAME), None):
             old_shown = same.path.relative_to(ROOT)
             if _body_lines(same.path) == _body_lines(f):
@@ -197,11 +226,18 @@ def organize(apply: bool = False, force: bool = False) -> tuple[Report, int]:
             report["lint 未通过"].append(f"{rel}：" + "；".join(f"{p.line} 行 {p.rule}" for p in errors[:3]))
             continue
         older = any(result == OLDER for result, _ in compared)
-        report["新增"].append(f"{shown}（旧版本）" if older else str(shown))
+        notes = [*(["旧版本"] if older else []), *([f"沿用仓库里的名称，原名 {rel.name}"] if renamed else [])]
+        report["新增"].append(f"{shown}（{'，'.join(notes)}）" if notes else str(shown))
         # out/ 里同一部法规的其他文件也要和它比
-        versions[name].append(replace(new, path=target if apply else f))
+        versions[key].append(replace(new, path=target if apply else f))
+        paths.setdefault(key, []).append(target if apply else f)
         if apply:
             target.parent.mkdir(parents=True, exist_ok=True)
-            f.rename(target)
+            if renamed:
+                target.write_text(_retitled(f.read_text(encoding="utf-8"), split_filename(target.name)[0]),
+                                  encoding="utf-8")
+                f.unlink()
+            else:
+                f.rename(target)
             moved += 1
     return report, moved

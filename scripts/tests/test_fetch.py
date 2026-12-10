@@ -6,6 +6,7 @@ from unittest import mock
 from lawref.fetch import pipeline
 from lawref.fetch.models import LawItem, Page
 from lawref.fetch.sources import FlkQuery, NationalLawDatabaseProvider, Provider, flk
+from lawref.text import title_key
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -101,6 +102,12 @@ class PipelineTest(unittest.IsolatedAsyncioTestCase):
         # 决定不下载，2000 年的版本已收录
         self.assertEqual([p.name for p in result.written], ["监狱法(2012-10-26).md"])
         self.assertEqual(requested, [1, 2, 3])
+
+    def test_known_ignores_bracket_width(self):
+        known = {title_key("某董事(理事)管理办法"): {"2025-04-22"}}
+        item_ = LawItem(id="1", title="某董事（理事）管理办法", released_by="", folder="部门规章/某部",
+                        publication_date="2025-04-22")
+        self.assertTrue(pipeline.is_known(item_, known))
 
     async def test_run_pages_limit(self):
         async def list_page(n):

@@ -17,7 +17,7 @@ from lawref.parse import ParseError, parse_file
 from lawref.parse.content import build, render
 from lawref.paths import OUT_DIR
 from lawref.repo import is_manual_law, law_files
-from lawref.text import short_title
+from lawref.text import short_title, title_key
 
 # 同时下载几部，也是同时打开的连接数上限。时间几乎都花在等网络上，解析一部只要几十毫秒
 JOBS = 4
@@ -85,18 +85,18 @@ def law_dates(path: Path) -> set[str]:
 
 
 def known_laws() -> dict[str, set[str]]:
-    """仓库（含 DLC）和 out/ 里已有的法规：{名称: {文件名和头部信息里的日期，没有日期为空串}}。"""
+    """仓库（含 DLC）和 out/ 里已有的法规：{title_key(名称): {文件名和头部信息里的日期，没有日期为空串}}。"""
     known: dict[str, set[str]] = {}
     for f in itertools.chain(law_files(include_dlc=True), OUT_DIR.rglob("*.md")):
         name, date = split_filename(f.name)
-        dates = known.setdefault(short_title(name), set())
+        dates = known.setdefault(title_key(name), set())
         dates.add(date or "")
         dates |= law_dates(f)
     return known
 
 
 def is_known(item: LawItem, known: dict[str, set[str]]) -> bool:
-    dates = known.get(short_title(item.title), set())
+    dates = known.get(title_key(item.title), set())
     if not item.publication_date:
         return "" in dates
     return item.publication_date in dates or (item.in_effect_date or "") in dates

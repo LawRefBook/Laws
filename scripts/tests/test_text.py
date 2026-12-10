@@ -17,6 +17,9 @@ class TextTest(unittest.TestCase):
         self.assertEqual(title_key("最高人民法院关于适用〈中华人民共和国婚姻法〉若干问题的解释（三）"),
                          title_key("最高人民法院关于适用《婚姻法》若干问题的解释（三）"))
         self.assertEqual(title_key("中华人民共和国 律师法"), "律师法")
+        # 括号全角半角是同一部
+        self.assertEqual(title_key("银行业金融机构董事(理事)和高级管理人员任职资格管理办法"),
+                         title_key("银行业金融机构董事（理事）和高级管理人员任职资格管理办法"))
 
     def test_strip_prc(self):
         self.assertEqual(strip_prc("中华人民共和国国务院"), "国务院")

@@ -27,10 +27,12 @@ from lawref.fetch.pipeline import (
 from lawref.fetch.sources import (
     AdministrativeRegulationDatabaseProvider,
     FlkQuery,
+    GazetteProvider,
     GovRegulationDatabaseProvider,
     NationalLawDatabaseProvider,
     WikisourceProvider,
     flk,
+    gongbao,
     xzfg,
 )
 from lawref.parse import ParseError, parse_file
@@ -135,6 +137,44 @@ async def download_gz(department: str, limit: int, jobs: int):
     click.echo(f"Downloading {limit if limit > 0 else 'all'}: {department or '全部部门'}")
     p = GovRegulationDatabaseProvider()
     finish(await run_pages(p, lambda n: p.search(n, department=department or None), limit, jobs=jobs))
+
+
+@click.command()
+@click.argument("issues", nargs=-1)
+@limit_option
+@async_command
+async def download_gongbao(issues: tuple[str, ...], limit: int, jobs: int):
+    """从国务院公报下载国务院令（行政法规）和部门令（部门规章）。
+
+    期号写成「2026-32」（某一期）、「2026」（一年的各期）或目录页链接，如
+    https://www.gov.cn/gongbao/2026/issue_13106/；不传时下载最新一期。只下载尚未收录的。
+    """
+    p = GazetteProvider()
+    try:
+        selected = gongbao.select_issues(await p.issues(), issues)
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="issues") from e
+    known = known_laws()
+    result = Result()
+    items: list[LawItem] = []
+    for issue in tqdm.tqdm(selected, unit="期", desc="目录", disable=len(selected) < 2):
+        try:
+            found = await p.issue_items(issue)
+        except (*net.NetworkError, ValueError) as e:
+            result.failures.append((issue.label, str(e) or repr(e)))
+            continue
+        for item in found:
+            if should_ignore(item.title) or is_known(item, known):
+                continue
+            if not item.publication_date:
+                result.failures.append((item.title, f"文章页里找不到标题或日期：{item.file_link}"))
+                continue
+            items.append(item)
+        if 0 < limit <= len(items):
+            items = items[:limit]
+            break
+    click.echo(f"{len(selected)} 期，{len(items)} 部待下载")
+    finish(await run(p, items, jobs=jobs, result=result))
 
 
 @click.command()
@@ -317,5 +357,5 @@ def parse_file_command(path: Path, folder: str, title: str | None, publish: str 
     click.echo("运行 `laws organize` 查看并移入仓库；刑法、民法典需要手动移入")
 
 
-COMMANDS = [download, download_all, download_dlc, download_gz, download_xzfg, download_list, download_versions, download_url,
+COMMANDS = [download, download_all, download_dlc, download_gz, download_gongbao, download_xzfg, download_list, download_versions, download_url,
             download_wikisource, parse_file_command]
