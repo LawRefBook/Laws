@@ -26,3 +26,7 @@ class Provider(ABC):
     def heading(self, item: LawItem) -> str:
         """文件里的 # 标题。"""
         return item.title
+
+    def body(self, item: LawItem, lines: list[str]) -> list[str]:
+        """解析出来的正文各行。同一页后面还排着别的法规、数据源认得出来时，在这里截掉。"""
+        return lines

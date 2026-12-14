@@ -201,6 +201,35 @@ def order_info(lines: list[str], title: str) -> OrderInfo:
 
 
 
+# 修改决定后面按附件重新公布各部规章的全文，排在同一页，没有题注，parse_html 认不出下一部从哪里开始：
+# 「附件14」「国际航行船舶出入境检验检疫管理办法」「第一章　总则」（海关总署令第262号）
+_ATTACHMENT_NUMBER = re.compile(r"^附件\d+$")
+_LAW_TITLE = re.compile(r"(?:法|条例|规定|办法|细则|规则)(?:[（(]试行[）)])?$")
+_LAW_START = re.compile(r"^第一[章条]")
+
+
+def own_lines(lines: list[str]) -> list[str]:
+    """正文到下一个附件里的规章为止。
+
+    只在这一部已经有第一条或第一章、下一个附件是一部从第一章或第一条开始的规章（标题可能折成两段）时截断，
+    规章自己的附件（申请书格式、示范文本）照留。
+    """
+    started = False
+    for i, line in enumerate(lines):
+        text = norm(line)
+        if _LAW_START.match(text):
+            started = True
+            continue
+        if not started or not _ATTACHMENT_NUMBER.match(text):
+            continue
+        for j in range(i + 2, min(i + 5, len(lines))):
+            if _LAW_START.match(norm(lines[j])):
+                if _LAW_TITLE.search(norm("".join(lines[i + 1:j]))):
+                    return lines[:i]
+                break
+    return lines
+
+
 def item_with_dates(item: LawItem, info: OrderInfo) -> LawItem:
     """题注里有公布、修正修订的，按题注：修订的取最后一次修订；没有题注、前面是修改决定的，按决定的题注；
     都没有时用令末署名的日期当公布日期。
@@ -280,3 +309,6 @@ class GazetteProvider(Provider):
     async def header_note(self, item: LawItem, parsed_note: str) -> str:
         """列目录时已经用题注和令拼好了，比原文里的题注全。"""
         return item.note or parsed_note
+
+    def body(self, item: LawItem, lines: list[str]) -> list[str]:
+        return own_lines(lines)

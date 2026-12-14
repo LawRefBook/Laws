@@ -176,6 +176,19 @@ SEVERAL = page(
     "第一条　为了规范企业经营异常名录管理，制定本办法。",
 )
 
+# 修改决定后面按附件重新公布各部规章的全文，没有题注（海关总署令第262号）。
+# 第一部带着自己的附件（申请书格式），第二部的标题折成两段
+ATTACHMENTS = page(
+    "海关总署关于修改部分规章的决定", "（2023年3月9日海关总署令第262号公布 自2023年4月15日起施行）",
+    "本决定自2023年4月15日起施行。",
+    "附件13", "出入境邮轮检疫管理办法",
+    "第一章　总　　则", "第一条　为了规范出入境邮轮检疫，制定本办法。", "第二条　申请人应当提交申请书。",
+    "附件1", "出入境邮轮检疫申请书（格式）",
+    "第四十五条　本办法自2017年1月1日起施行。",
+    "附件14", "中华人民共和国海关关于", "境内公路承运海关监管货物的运输企业及其车辆的管理办法",
+    "第一章　总　　则", "第一条　为加强管理，制定本办法。",
+)
+
 # 决定后面重新公布的全文没有自己的题注
 REPUBLISHED = page(
     "公安部关于修改《警车管理规定》的决定",
@@ -325,6 +338,19 @@ class DatesTest(unittest.TestCase):
         self.assertEqual(doc.lines, ["第一条 为了规范个体工商户年度报告，制定本办法。", "第二条 本办法自2014年10月1日起施行。"])
         doc = parse_file(self.write(SEVERAL), "企业经营异常名录管理办法")
         self.assertEqual(doc.lines, ["第一条 为了规范企业经营异常名录管理，制定本办法。"])
+
+    def test_attachments_on_one_page(self):
+        # 正文到下一个附件里的规章为止，自己的附件留着
+        doc = parse_file(self.write(ATTACHMENTS), "出入境邮轮检疫管理办法")
+        lines = gongbao.own_lines(doc.lines)
+        self.assertEqual(lines[-3:], ["附件1", "出入境邮轮检疫申请书（格式）", "第四十五条 本办法自2017年1月1日起施行。"])
+        self.assertFalse(any("境内公路" in line for line in lines))
+        # 最后一个附件一直到页尾
+        doc = parse_file(self.write(ATTACHMENTS), "中华人民共和国海关关于境内公路承运海关监管货物的运输企业及其车辆的管理办法")
+        self.assertEqual(gongbao.own_lines(doc.lines), doc.lines)
+        self.assertEqual(doc.lines[-1], "第一条 为加强管理，制定本办法。")
+        # 没有第一条之前的「附件N」不算：决定本身的附件
+        self.assertEqual(gongbao.own_lines(["附件1", "某某办法", "第一条 甲。"]), ["附件1", "某某办法", "第一条 甲。"])
 
     def test_republished_without_note(self):
         self.assertEqual(self.dates(REPUBLISHED, "警车管理规定"), (

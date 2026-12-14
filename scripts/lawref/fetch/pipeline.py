@@ -117,7 +117,7 @@ async def process_item(provider: Provider, item: LawItem, place: Place = default
         doc = await asyncio.to_thread(parse_file, path, title)
     except ParseError as e:
         raise ProcessError(str(e)) from e
-    lines = build(doc.title, await provider.header_note(item, doc.note), doc.lines)
+    lines = build(doc.title, await provider.header_note(item, doc.note), provider.body(item, doc.lines))
     if not lines:
         raise ProcessError(f"没有解析出正文：{path.name}")
     lines = with_effective_date(lines, item.in_effect_date, item.publication_date)
