@@ -17,6 +17,7 @@ from lawref.db.analysis import (
     extract_valid_from,
     header_repeal_date,
 )
+from lawref.document import law_filename
 
 
 def law_text(title, body, header=("2020年1月1日 通过",)):
@@ -258,6 +259,18 @@ class UpdateTest(unittest.TestCase):
         count, _ = self.update()
         self.assertEqual(count["created"], 1)
         self.assertEqual(self.law("某条例").valid_from, "2026-12-01")
+
+    def test_truncated_filename_takes_name_from_title(self):
+        title = "某某人民代表大会常务委员会关于" + "废止《某某条例》" * 20 + "的决定"
+        name = law_filename(title, "2022-04-06")
+        self.write(f"有关法律问题和重大问题的决定/{name}", law_text(title, ["一、内容"]))
+        count, _ = self.update()
+        self.assertEqual(count["created"], 1)
+        law = self.law(title)
+        self.assertEqual(law.filename, name.removesuffix(".md"))
+        # 再次更新能按 filename 找到文件，不会当作新文件
+        count, _ = self.update()
+        self.assertEqual((count["created"], count["missing"]), (0, 0))
 
     def test_versions_chain_including_judicial_interpretations(self):
         for folder, name in (("行政法规", "甲条例"), ("司法解释", "某规定（三）")):

@@ -20,7 +20,8 @@ from lawref.db.analysis import (
 from lawref.db.citations import LawRef, Resolver
 from lawref.db.models import FOREVER, UNKNOWN_EXPIRY, Category, Citation, Law, LawFlag, Relationship
 from lawref.db.store import Database
-from lawref.document import split_stem
+from lawref.document import is_truncated, split_stem
+from lawref.text import short_title
 
 # 部门规章目录的顺序：国家规章库的部门列表（国务院机构序列），目录名按仓库里的写法
 DEPARTMENT_ORDER = [
@@ -100,12 +101,18 @@ def sync_files(db: Database) -> dict[str, int]:
         category = Category.get_or_create_category(folder)
         level = get_law_level_by_folder(folder)
 
+        # 文件名截短过的，名称取正文的标题，filename 记下文件名
+        filename = None
+        if is_truncated(name) and (title := _title(path)):
+            filename, name = path.stem, title
+
         same = [law for law in missing if law.name == name and law.publish == publish]
         if len(same) == 1:
             law = same[0]
             missing.remove(law)
             law.category_id = category.id
             law.level = level
+            law.filename = filename
             law.save()
             count["moved"] += 1
             print(f"↪️ {law} 移到了 {folder}")
@@ -114,13 +121,21 @@ def sync_files(db: Database) -> dict[str, int]:
             print(f"⚠️ 与已有记录同名同日期，没有入库：{rel}")
             count["unindexed"] += 1
             continue
-        claimed[path] = Law.create(name=name, publish=publish, category_id=category.id, level=level)
+        claimed[path] = Law.create(name=name, publish=publish, category_id=category.id, level=level,
+                                   filename=filename)
         count["created"] += 1
 
     for law in missing:
         print(f"⚠️ 找不到文件：{law}（{categories[law.category_id].folder if law.category_id in categories else '目录不存在'}）")
     count["missing"] = len(missing)
     return count
+
+
+def _title(path: Path) -> str | None:
+    """正文第一行「# 标题」里的名称，按 short_title 去掉「中华人民共和国」。"""
+    with path.open(encoding="utf-8") as f:
+        first = f.readline().strip()
+    return short_title(first[2:].strip()) if first.startswith("# ") else None
 
 
 def update_flags(db: Database) -> int:

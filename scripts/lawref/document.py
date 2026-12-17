@@ -24,11 +24,28 @@ def split_filename(filename: str) -> tuple[str, str | None]:
     return split_stem(filename.removesuffix(".md"))
 
 
+# Linux 的文件名最多 255 字节（UTF-8，一个汉字 3 字节），超长的文件在 CI 里检出不了
+MAX_FILENAME_BYTES = 255
+# 名称截短后以它结尾，数据库从正文的标题取全名
+TRUNCATED = "…"
+
+
 def law_filename(title: str, date: str | None = None) -> str:
-    """按仓库的命名规则拼文件名：名称按 short_title 去掉「中华人民共和国」。"""
+    """按仓库的命名规则拼文件名：名称按 short_title 去掉「中华人民共和国」，太长时截短，以「…」结尾。"""
     # 「核苷酸和/或氨基酸…」里的斜杠会被当成目录
     name = short_title(title).replace("/", "／")
-    return f"{name}({date}).md" if date else f"{name}.md"
+    suffix = f"({date}).md" if date else ".md"
+    budget = MAX_FILENAME_BYTES - len(suffix.encode())
+    if len(name.encode()) > budget:
+        budget -= len(TRUNCATED.encode())
+        while len(name.encode()) > budget:
+            name = name[:-1]
+        name += TRUNCATED
+    return name + suffix
+
+
+def is_truncated(name: str) -> bool:
+    return name.endswith(TRUNCATED)
 
 
 def canonical_filename(filename: str) -> str:

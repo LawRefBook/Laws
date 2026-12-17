@@ -65,6 +65,16 @@ class DocumentTest(unittest.TestCase):
         self.assertEqual(canonical_filename("中华人民共和国监狱法(2012-10-26).md"), "监狱法(2012-10-26).md")
         self.assertEqual(canonical_filename("监狱法.txt"), "监狱法.txt")
 
+    def test_law_filename_too_long(self):
+        title = "某某人民代表大会常务委员会关于" + "废止《某某条例》" * 20 + "的决定"
+        name = law_filename(title, "2022-04-06")
+        self.assertLessEqual(len(name.encode()), 255)
+        self.assertTrue(name.endswith("…(2022-04-06).md"))
+        self.assertTrue(title.startswith(split_filename(name)[0].removesuffix("…")))
+        # 截短后再规范一次不变
+        self.assertEqual(canonical_filename(name), name)
+        self.assertEqual(law_filename("某法", "2022-04-06"), "某法(2022-04-06).md")
+
     def test_sections(self):
         text = "# 某法\n\n2020年1月1日 通过\n\n<!-- INFO END -->\n\n第一条 内容\n"
         self.assertEqual(head_of(text), "# 某法\n\n2020年1月1日 通过\n\n")

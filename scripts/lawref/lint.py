@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lawref.dates import to_cn
-from lawref.document import INFO_END, split_stem
+from lawref.document import INFO_END, MAX_FILENAME_BYTES, split_stem
 from lawref.numerals import cn_to_int
 from lawref.parse.table import TABLE_END, TABLE_START
 from lawref.paths import ROOT
@@ -49,6 +49,9 @@ def lint_text(path: Path, text: str) -> list[Problem]:
 
     def add(line: int, rule: str, content: str = "", error: bool = True):
         problems.append(Problem(path, line, rule, content, error))
+
+    if len(path.name.encode()) > MAX_FILENAME_BYTES:
+        add(1, "filename-too-long", f"{len(path.name.encode())} 字节")
 
     lines = text.split("\n")
     first = next((i for i, line in enumerate(lines) if line.strip()), None)
