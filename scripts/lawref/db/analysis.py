@@ -2,7 +2,7 @@
 import re
 from pathlib import Path
 
-from lawref.dates import SPACED_DATE_RE, iso_of
+from lawref.dates import DATE_RE, SPACED_DATE_RE, iso_of
 from lawref.document import INFO_END, body_of
 from lawref.text import strip_prc
 
@@ -43,7 +43,7 @@ def content_flags(content: str) -> tuple[bool, bool]:
 
 def get_law_level_by_folder(folder: Path) -> str:
     root_folder = folder.parts[0] if folder.parts else ""
-    if root_folder in ("司法解释", "地方性法规", "宪法", "案例", "行政法规", "部门规章"):
+    if root_folder in ("司法解释", "地方性法规", "宪法", "案例", "行政法规", "监察法规", "部门规章"):
         return root_folder
     return "法律"
 
@@ -100,6 +100,51 @@ def effective_date(content: str, publish: str | None) -> str | None:
     return found
 
 
+# 头部写明本法规废止的行：「2013年9月1日 废止」「…施行，本条例废止」「《…的决定》（法释〔2020〕16号）废止」。
+# 「同时废止」废止的是别的法规，「第三次修订和第四次修订废止」废止的是修订，都不算。
+_REPEAL_EVENT = re.compile(
+    r"^(?:废止|.*本(?:法|条例|规定|办法|细则|意见|解释|决定|规则|批复|答复|复函|函|通知|规程|纪要)(?:届时)?废止"
+    r"|.*》(?:（[^（）]*）)?废止)。?$")
+
+
+def header_repeal_date(content: str) -> str | None:
+    """头部写明的本法规废止日期，没有就是 None。"""
+    if INFO_END not in content:
+        return None
+    for line in content.split(INFO_END, 1)[0].splitlines()[1:]:
+        line = line.strip()
+        m = re.match(SPACED_DATE_RE, line)
+        if m and _REPEAL_EVENT.match(line[m.end():].strip()):
+            return iso_of(m)
+    return None
+
+
+_CLAUSE_EFFECTIVE = re.compile(rf"自(?:{DATE_RE}|公布之日)起施行")
+
+
+def abolish_clause_dates(content: str) -> dict[str, str]:
+    """「本法自2006年1月1日起施行。…《国家公务员暂行条例》同时废止」：被废止的法规名 → 这一段写的施行日期。
+
+    修订后的版本往往原样保留这一段，废止发生在原法施行那天，不是修订版施行那天。
+    「自公布之日起施行」取头部最早的日期，即原法通过、公布的日期。
+    """
+    head, sep, body = content.partition(INFO_END)
+    if not sep:
+        return {}
+    head_dates = sorted(iso_of(m) for line in head.splitlines()[1:]
+                        if (m := re.match(SPACED_DATE_RE, line.strip())))
+    found = {}
+    for line in body.splitlines():
+        if "同时废止" not in line or not (m := _CLAUSE_EFFECTIVE.search(line)):
+            continue
+        date = iso_of(re.search(SPACED_DATE_RE, m.group(0))) if "公布之日" not in m.group(0) else (head_dates or [None])[0]
+        if not date:
+            continue
+        for name in extract_abolished_law_names(f"{INFO_END}\n{line[m.end():]}"):
+            found.setdefault(name, date)
+    return found
+
+
 def extract_abolished_law_names(content: str) -> list[str]:
     # 匹配紧邻「（同时）废止」之前、由、和，分隔的连续《...》法律名
     # 避免匹配「修改或者废止」「修订、废止」等无具体法律名的情形
@@ -107,8 +152,12 @@ def extract_abolished_law_names(content: str) -> list[str]:
     _, sep, body = content.partition(INFO_END)
     text = body if sep else content
     found = []
-    clause = re.compile(r"((?:《[^》]+》[、和，]?)+)(?:同时)?废止")
+    # 「修改《甲》和废止《乙》」：废止后面紧跟书名号的，废止的是后面那部
+    clause = re.compile(r"((?:《[^》]+》[、和，]?)+)(?:同时)?废止(?![《〈])")
     for m in clause.finditer(text):
+        # 「依据已被《公路安全保护条例》废止」「已被1996年《刑事诉讼法》废止」：《》里的是废止别的法规的那部
+        if "被" in re.split(r"[，。；：、\n]", text[max(0, m.start() - 20):m.start()])[-1]:
+            continue
         found += re.findall(r"《([^》]+)》", m.group(1))
     # 「1991年…通过的《A》和1993年…发布的《B》同时废止」：名称之间隔着日期和机关，取这一句里的全部
     for m in re.finditer(r"([^。；\n]*)同时废止", text):
@@ -163,7 +212,8 @@ def decision_listed_date(content: str, name: str) -> str | None:
 
     「三、危险化学品安全管理条例（2002年1月26日…公布 根据2013年12月7日…第二次修订）」→ 2013-12-07；
     表格「| 59 | 广播电视设施保护条例 | 1987年4月24日国务院发布 | … | 被2000年11月5日…公布的《…》明令废止 |」
-    只看名称后面那一栏 → 1987-04-24。比库里最新版本早，废止的是更早的同名版本。
+    看名称后面讲废止原因以外的各栏 → 1987-04-24；「| 4 | 事业单位财务规则 | 财政部 | 财政部令第68号 | 2012年2月7日 |」→ 2012-02-07。
+    比库里最新版本早，废止的是更早的同名版本。
     """
     dates = []  # 同一部法规的几个版本可能各占一行，取所有行里最晚的
     for line in body_of(content).splitlines():
@@ -172,7 +222,8 @@ def decision_listed_date(content: str, name: str) -> str | None:
             cells = [_normalize_name(c.strip()) for c in line.strip("|").split("|")]
             if name not in cells or cells.index(name) + 1 >= len(cells):
                 continue
-            text = cells[cells.index(name) + 1]
+            # 名称后面各栏（发布机关、文号、日期），说明废止原因的那栏「被…明令废止」是别的法规的日期
+            text = " ".join(c for c in cells[cells.index(name) + 1:] if not re.search(r"废止|失效|被|代替|取代|不再", c))
         elif (item := _LIST_ITEM.match(line)) and _normalize_name(item.group(1)).startswith(name):
             # 一项占一行，名称后面的都是这一项的发布、修订记录
             text = _normalize_name(item.group(1))[len(name):]
@@ -200,12 +251,32 @@ def scan_decision(content: str) -> tuple[list[str], list[str]]:
     abolish_attachments = {n for line in lines if _ABOLISHES.search(line)
                            for n in re.findall(r"附件\s*(\d+)", line)}
     names, amended, active, name_column = [], [], False, None
+    # 单独一行的「附件：」后面那行不是条目也不是表格，就是附件的标题
+    awaiting_title = False
     for line in lines:
         if not line:
             continue
         item = _LIST_ITEM.match(line)
+        if awaiting_title and not item and not line.startswith("|"):
+            awaiting_title = False
+            active = active or (bool(_ABOLISHES.search(line)) and not _AMENDS.search(line))
+            continue
+        awaiting_title = False
+        # 名单里分组的小标题：「一、已经被新法替代、覆盖或者吸收，不再适用的13件」
+        if item and active and re.search(r"的[0-9一二三四五六七八九十百]+件$", item.group(1)):
+            continue
+        # 「一、决定予以废止的规章」「二、决定予以修改的规章」：一段的标题，不是名单里的一项
+        if item and re.fullmatch(r"[^《〈（(]*(?:废止|失效|修改|修订|修正)[^《〈（(]*的(?:规章|行政法规|法规|地方性法规|"
+                                 r"司法解释|规范性文件|文件)[：:。]?", item.group(1)):
+            active = bool(_ABOLISHES.search(item.group(1))) and not re.search(r"修改|修订|修正", item.group(1))
+            name_column = None
+            continue
         if item and (m := _INLINE_ABOLISH.match(item.group(1))):
             names += re.findall(r"《([^》]+)》", m.group(1))
+            continue
+        # 「二、对《西安市水资源管理办法》（…）予以废止」
+        if item and re.search(r"予以废止[。；]?$", item.group(1)) and (m := re.match(r"^(?:对|将)?《([^》]+)》", item.group(1))):
+            names.append(m.group(1))
             continue
         if item and not active and (m := _AMEND_ITEM.match(item.group(1))):
             amended.append(m.group(1))
@@ -216,6 +287,7 @@ def scan_decision(content: str) -> tuple[list[str], list[str]]:
             if m := re.fullmatch(r"附件\s*(\d*)[：:]?", line):
                 # 「附件2」单独一行：看总述里它是不是废止名单，否则等下一行的标题
                 active = m.group(1) in abolish_attachments
+                awaiting_title = True
             else:
                 active = bool(_ABOLISHES.search(line)) and not _AMENDS.search(line)
             name_column = None
@@ -248,7 +320,9 @@ _IMPLEMENTED_SUFFIX = re.compile(r"^(.+?法)实施(?:条例|细则|办法)")
 
 
 def _normalize_name(name: str) -> str:
-    return strip_prc(name).replace("(", "（").replace(")", "）")
+    # 库里的名称书名号里也去掉了「中华人民共和国」：「关于《民法通则》第九十九条…的解释」
+    name = re.sub("([《〈])中华人民共和国", r"\1", strip_prc(name))
+    return name.replace("(", "（").replace(")", "）")
 
 
 def extract_implemented_law_names(name: str) -> list[tuple[str, str]]:
@@ -269,6 +343,7 @@ _BASIS = re.compile(r"(?:根据|依据|依照)(.*?)制定本")
 BASIS_TARGET_LEVELS = {
     "部门规章": ("法律", "行政法规"),
     "行政法规": ("法律",),
+    "监察法规": ("法律",),
     "地方性法规": ("法律", "行政法规"),
 }
 

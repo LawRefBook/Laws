@@ -15,11 +15,34 @@ from lawref.db.analysis import (
     extract_decision_abolished_names,
     extract_decision_amended_names,
     extract_valid_from,
+    header_repeal_date,
 )
 
 
 def law_text(title, body, header=("2020年1月1日 通过",)):
     return "\n\n".join([f"# {title}", *header, "<!-- INFO END -->", *body]) + "\n"
+
+
+class HeaderRepealTest(unittest.TestCase):
+
+    def test_repeal_lines(self):
+        for line, date in [
+            ("2013年9月1日 废止", "2013-09-01"),
+            ("2015年2月4日 《最高人民法院关于适用〈中华人民共和国民事诉讼法〉的解释》施行，本意见废止", "2015-02-04"),
+            ("2018年7月1日 《中华人民共和国烟叶税法》施行，本条例届时废止", "2018-07-01"),
+            ("2012年11月9日 《国务院关于修改和废止部分行政法规的决定》废止", "2012-11-09"),
+            ("2021年1月1日 《最高人民法院关于废止部分司法解释及相关规范性文件的决定》（法释〔2020〕16号）废止", "2021-01-01"),
+            ("2006年6月1日 《药品说明书和标签管理规定》施行，本规定废止", "2006-06-01"),
+            # 废止的是别的法规、是修订，或者是修正决定
+            ("2013年11月29日 辽宁省第十二届人民代表大会常务委员会第五次会议批准的《鞍山市扬尘污染防治管理条例》同时废止", None),
+            ("2018年6月7日 《国家卫生健康委员会关于宣布失效第三批委文件的决定》（国卫办发〔2018〕15号）第三次修订和第四次修订废止", None),
+            ("2015年12月16日 《水利部关于废止和修改部分规章的决定》第一次修正", None),
+        ]:
+            with self.subTest(line):
+                self.assertEqual(header_repeal_date(law_text("某条例", ["第一条 内容"], ("2000年1月1日 通过", line))), date)
+
+    def test_body_not_read(self):
+        self.assertIsNone(header_repeal_date(law_text("某条例", ["2013年9月1日 废止"])))
 
 
 class EffectiveDateTest(unittest.TestCase):
@@ -88,6 +111,32 @@ class DecisionAbolishTest(unittest.TestCase):
         self.assertEqual(extract_decision_amended_names(text), ["甲条例", "乙条例", "丁办法"])
         self.assertEqual(extract_decision_abolished_names(text), ["戊条例"])
 
+    def test_bare_attachment_then_title(self):
+        # 「附件：」单独一行，下一行才是标题；名单按类分组，组标题不是名称
+        self.assertEqual(self.names(
+            "附件：失效的法律、有关法律问题的决定目录（2件）", "附件：", "失效的法律、有关法律问题的决定目录", "（2件）",
+            "一、已经被新法替代，不再适用的1件", "1.甲决定（1955年11月8日通过）",
+            "二、已执行完毕，事实上已经失效的1件", "1.中华人民共和国乙法（1990年6月28日通过）",
+        ), ["甲决定", "乙法"])
+
+    def test_sections_by_item_heading(self):
+        # 「一、决定予以废止的规章」「二、决定予以修改的规章」分段，修改的那段不算
+        self.assertEqual(self.names(
+            "我部决定对下列规章予以废止或者修改：", "一、决定予以废止的规章", "（一）甲办法（2001年，局令第3号）",
+            "二、决定予以修改的规章", "（九）乙办法（2010年，部令第11号）", "1.删去第七条。",
+        ), ["甲办法"])
+
+    def test_amend_one_abolish_another(self):
+        body = ("西安市人民政府关于修改《甲办法》和废止《乙办法》的决定", "一、对《甲办法》作出修改",
+                "（一）将第四条修改为：“内容”", "二、对《乙办法》（2002年11月13日市政府令第3号公布）予以废止。")
+        self.assertEqual(self.names(*body), ["乙办法"])
+        self.assertEqual(extract_abolished_law_names(law_text("决定", body)), [])
+
+    def test_passive_abolish_not_counted(self):
+        text = law_text("某某关于废止部分文件的决定", ["免予起诉制度已被1996年《中华人民共和国刑事诉讼法》废止。",
+                                                "依据已被《公路安全保护条例》废止，不再适用。"])
+        self.assertEqual(extract_abolished_law_names(text), [])
+
     def test_table(self):
         self.assertEqual(self.names(
             "附件1 国务院决定废止的行政法规目录（49件）", "<!-- TABLE -->",
@@ -96,6 +145,12 @@ class DecisionAbolishTest(unittest.TestCase):
 
 
 class DecisionListedDateTest(unittest.TestCase):
+
+    def test_table_date_in_later_column(self):
+        text = law_text("财政部关于公布废止和失效的财政规章和规范性文件目录的决定", [
+            "| 序号 | 名称 | 发布机关 | 文号 | 发布日期 |", "|---|---|---|---|---|",
+            "| 4 | 事业单位财务规则 | 财政部 | 财政部令第68号 | 2012年2月7日 |"])
+        self.assertEqual(decision_listed_date(text, "事业单位财务规则"), "2012-02-07")
 
     def test_list_item_takes_latest_revision(self):
         text = law_text("国务院关于修改和废止部分行政法规的决定", [
@@ -325,6 +380,60 @@ class UpdateTest(unittest.TestCase):
         problems = db.check()
         self.assertEqual(len(problems), 2)
         self.assertTrue(all("北京市统计条例" in p for p in problems))
+
+    def test_header_repeal_sets_expiry(self):
+        repealed = ("2000年1月1日 通过", "2015年1月1日 《丙条例》施行，本条例废止")
+        self.write("行政法规/甲条例(2000-01-01).md", law_text("甲条例", ["第一条 内容"], ("2000年1月1日 通过", "2010年1月1日 废止")))
+        self.write("行政法规/乙条例(2000-01-01).md", law_text("乙条例", ["第一条 内容"], repealed))
+        self.write("行政法规/乙条例(2008-01-01).md", law_text("乙条例", ["第一条 内容"], repealed))
+        self.write("行政法规/丁条例(2000-01-01).md", law_text("丁条例", ["第一条 内容"], (
+            "2000年1月1日 通过", "2005年1月1日 某次会议批准的《戊条例》同时废止")))
+        count, _ = self.update()
+        self.assertEqual(count["invalidated"], 2)
+        self.assertEqual(self.law("甲条例").valid_to, "2010-01-01")
+        # 旧版本的失效日期由版本链决定，最新版本取头部的日期
+        self.assertEqual(self.law("乙条例", "2000-01-01").valid_to, "2008-01-01")
+        self.assertEqual(self.law("乙条例", "2008-01-01").valid_to, "2015-01-01")
+        self.assertEqual(self.law("丁条例").valid_to, "2099-12-31")
+        # 再更新一次不会被当成没有依据的失效日期恢复
+        count, _ = self.update()
+        self.assertEqual((count["invalidated"], count["restored"]), (0, 0))
+        self.assertEqual(self.law("甲条例").valid_to, "2010-01-01")
+        # 头部的日期改了，跟着改
+        self.write("行政法规/甲条例(2000-01-01).md", law_text("甲条例", ["第一条 内容"], ("2000年1月1日 通过", "2011年1月1日 废止")))
+        self.update()
+        self.assertEqual(self.law("甲条例").valid_to, "2011-01-01")
+
+    def test_header_repeal_before_next_version(self):
+        # 2018 年的解释 2021 年废止，2026 年又发布了同名的新解释：旧的在 2021 年失效，不是 2026 年
+        self.write("司法解释/甲解释(2018-12-29).md", law_text("甲解释", ["第一条 内容"], (
+            "2018年12月29日 公布", "2021年1月1日 《乙决定》废止")))
+        self.write("司法解释/甲解释(2026-06-29).md", law_text("甲解释", ["第一条 内容"], ("2026年6月29日 公布",)))
+        self.update()
+        self.assertEqual(self.law("甲解释", "2018-12-29").valid_to, "2021-01-01")
+        self.assertEqual(self.law("甲解释", "2026-06-29").valid_to, "2099-12-31")
+        count, _ = self.update()
+        self.assertEqual((count["versions"], count["invalidated"], count["restored"]), (0, 0, 0))
+
+    def test_abolish_on_original_commencement(self):
+        # 库里只有新法的修订版，修订版保留了原法「自2006年1月1日起施行。…同时废止」
+        self.write("行政法规/甲暂行条例(1993-08-14).md", law_text("甲暂行条例", ["第一条 内容"]))
+        self.write("法律/乙法(2017-09-01).md", law_text("乙法", [
+            "第九十条 本法自2006年1月1日起施行。1993年8月14日国务院公布的《甲暂行条例》同时废止。"],
+            ("2005年4月27日 通过", "2017年9月1日 修正", "2018年1月1日 施行")))
+        # 「自公布之日起施行」：取头部最早的日期
+        self.write("法律/丙法（试行）(1982-03-08).md", law_text("丙法（试行）", ["第一条 内容"]))
+        self.write("法律/丙法(2017-06-27).md", law_text("丙法", [
+            "第二百条 本法自公布之日起施行，《中华人民共和国丙法（试行）》同时废止。"],
+            ("1991年4月9日 通过", "2017年6月27日 修正", "2017年7月1日 施行")))
+        # 被废止的法规文件名日期不早于这个日期：按新法本身生效的日期
+        self.write("行政法规/丁暂行办法(2002-07-01).md", law_text("丁暂行办法", ["第一条 内容"]))
+        self.write("行政法规/丁办法(2017-03-01).md", law_text("丁办法", [
+            "第三十二条 本办法自2002年7月1日起施行。《丁暂行办法》同时废止。"], ("2017年3月1日 修订",)))
+        self.update()
+        self.assertEqual(self.law("甲暂行条例").valid_to, "2006-01-01")
+        self.assertEqual(self.law("丙法（试行）").valid_to, "1991-04-09")
+        self.assertEqual(self.law("丁暂行办法").valid_to, "2017-03-01")
 
     def test_expiry_restored_after_rename(self):
         self.write("行政法规/甲规定(2007-09-19).md", law_text("甲规定", ["第一条 内容"]))

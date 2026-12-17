@@ -5,6 +5,7 @@ from pathlib import Path
 
 from lawref.db.analysis import (
     BASIS_TARGET_LEVELS,
+    abolish_clause_dates,
     content_flags,
     decision_listed_date,
     effective_date,
@@ -14,6 +15,7 @@ from lawref.db.analysis import (
     extract_decision_amended_names,
     extract_implemented_law_names,
     get_law_level_by_folder,
+    header_repeal_date,
 )
 from lawref.db.citations import LawRef, Resolver
 from lawref.db.models import FOREVER, UNKNOWN_EXPIRY, Category, Citation, Law, LawFlag, Relationship
@@ -45,7 +47,9 @@ def update(db: Database) -> dict[str, int]:
         update_dlc_category(db)
         update_department_categories(db)
         count["invalidated"] = invalidate_laws(db)
-        count["restored"] = restore_unexplained_expiry(db)
+        changed, repealed = expire_by_header(db)
+        count["invalidated"] += changed
+        count["restored"] = restore_unexplained_expiry(db, repealed)
         update_amendments(db)
         update_implementations(db)
         # 用到上面生成的关系，放在最后
@@ -161,14 +165,21 @@ def update_flags(db: Database) -> int:
 
 
 def update_versions(db: Database) -> int:
-    """所有法规写入生效日期；同名多个版本时，上一版本在下一版本生效时失效。"""
+    """所有法规写入生效日期；同名多个版本时，上一版本在下一版本生效时失效。
+
+    上一版本头部写明更早就废止了的（废止几年后又发布了同名的新规定），在废止那天失效。
+    """
     categories = {c.id: c for c in Category.select()}
     changed = set()
     groups = defaultdict(list)
+    repealed_on = {}
     for law in Law.select():
         groups[law.name].append(law)
         if path := db.resolve(law, categories):
-            valid_from = effective_date(path.read_text(encoding="utf-8"), law.publish)
+            content = path.read_text(encoding="utf-8")
+            if date := header_repeal_date(content):
+                repealed_on[law.id] = date
+            valid_from = effective_date(content, law.publish)
             # 已有的值多数来自法规库的施行日期，修正版的施行日期往往不在正文里，所以保留。
             # 只补空值，以及更正「取了发布日期、正文却写明更晚施行」的旧结果。
             stale = bool(law.publish and law.valid_from == law.publish and valid_from and valid_from > law.publish)
@@ -192,10 +203,13 @@ def update_versions(db: Database) -> int:
         laws.sort(key=lambda x: x.publish)
         for previous, law in itertools.pairwise(laws):
             Relationship.relate(law, previous, Relationship.SUPERSEDES, law.valid_from)
-            if law.valid_from and previous.valid_to != law.valid_from:
-                previous.valid_to = law.valid_from
+            end = law.valid_from
+            if end and (repealed := repealed_on.get(previous.id)) and repealed < end:
+                end = repealed
+            if end and previous.valid_to != end:
+                previous.valid_to = end
                 changed.add(previous)
-                print(f"✅ {previous} 失效于 {law.valid_from}")
+                print(f"✅ {previous} 失效于 {end}")
 
     for law in changed:
         law.save()
@@ -260,16 +274,19 @@ def update_amendments(db: Database):
                 Relationship.relate(law, target, Relationship.AMENDS, date)
 
 
-def restore_unexplained_expiry(db: Database) -> int:
+def restore_unexplained_expiry(db: Database, repealed: set = frozenset()) -> int:
     """失效日期没有依据的恢复成长期有效。
 
-    失效日期由版本链（supersedes）和废止条款（abolishes）决定。文件改名、拆开同名法规之后，
-    原来的依据没了，旧的失效日期却还留着；这里在关系重建后把它们改回来。1970-01-01 是手工标记，不动。
+    失效日期由版本链（supersedes）、废止条款（abolishes）和头部写明的废止日期（repealed，见 expire_by_header）决定。
+    文件改名、拆开同名法规之后，原来的依据没了，旧的失效日期却还留着；这里在关系重建后把它们改回来。
+    1970-01-01 是手工标记，不动。
     """
     explained = Relationship.select(Relationship.target_id).where(
         Relationship.type.in_([Relationship.SUPERSEDES, Relationship.ABOLISHES]))
     count = 0
     for law in Law.select().where(Law.valid_to.not_in([FOREVER, UNKNOWN_EXPIRY]), Law.id.not_in(explained)):
+        if law.id in repealed:
+            continue
         print(f"↩️ {law} 失效于 {law.valid_to} 没有依据，恢复为长期有效")
         law.valid_to = FOREVER
         law.save()
@@ -277,10 +294,34 @@ def restore_unexplained_expiry(db: Database) -> int:
     return count
 
 
+def expire_by_header(db: Database) -> tuple[int, set]:
+    """头部写明「X年X月X日 废止」的，在那天失效；返回改动的条数和有这一行的法规 id。
+
+    库里没有废止它的文件时（废止决定没收录、被别的地方的法规废止），靠这一行记下失效日期。
+    版本链（supersedes）、废止条款（abolishes）已经给出失效日期的不改：旧版本也常带着这一行。
+    1970-01-01 是手工标记，不动。
+    """
+    explained = {r.target_id for r in Relationship.select(Relationship.target_id).where(
+        Relationship.type.in_([Relationship.SUPERSEDES, Relationship.ABOLISHES]))}
+    changed, repealed = 0, set()
+    for law, path in db.resolved_laws():
+        date = header_repeal_date(path.read_text(encoding="utf-8"))
+        if not date:
+            continue
+        repealed.add(law.id)
+        if law.id not in explained and law.valid_to not in (date, UNKNOWN_EXPIRY):
+            law.valid_to = date
+            law.save()
+            print(f"✅ {law} 头部写明废止于 {date}")
+            changed += 1
+    return changed, repealed
+
+
 def invalidate_laws(db: Database) -> int:
     """正文写明「《某法》同时废止」的，某法最后一个版本在本法生效时失效。案例只是引述，不算。
 
-    新法的后续版本往往保留「《某法》同时废止」，几部法规都写了的，取最早生效的那一部。
+    新法的后续版本往往保留「《某法》同时废止」，几部法规都写了的，取最早生效的那一部；
+    同一段写了原法的施行日期的，按那个日期，库里没有原法那个版本时也对。
     """
     count = 0
     # 被废止的版本 id → (生效日期, 废止它的法规, 被废止的版本)
@@ -291,12 +332,15 @@ def invalidate_laws(db: Database) -> int:
         content = path.read_text(encoding="utf-8")
         # 国务院的废止决定列名单，其余法规写「《某法》同时废止」
         if "决定" in law.name:
-            abolished_names = extract_decision_abolished_names(content) or extract_abolished_law_names(content)
+            # 只修改不废止的决定后面附着修改后的全文，里面「《某规定》同时废止」说的是那部规定当年废止的旧法
+            abolished_names = extract_decision_abolished_names(content) or (
+                [] if "修改" in law.name and "废止" not in law.name else extract_abolished_law_names(content))
         else:
             abolished_names = extract_abolished_law_names(content)
-        valid_from = law.valid_from or law.publish
-        if not abolished_names or not valid_from:
+        law_valid_from = law.valid_from or law.publish
+        if not abolished_names or not law_valid_from:
             continue
+        clause_dates = abolish_clause_dates(content)
         for name in abolished_names:
             # 同名版本之间的失效衔接由 update_versions 处理，此处只处理跨法律废止
             if name == law.name:
@@ -305,6 +349,12 @@ def invalidate_laws(db: Database) -> int:
             if not versions:
                 continue
             last = versions[-1]
+            # 修订版保留的「本法自2006年1月1日起施行。…同时废止」：废止在原法施行那天，
+            # 那天被废止的法规得已经施行了
+            valid_from = law_valid_from
+            started = last.valid_from or last.publish
+            if (clause := clause_dates.get(name)) and clause < valid_from and (not started or started < clause):
+                valid_from = clause
             # 仅当该版本在废止生效日期之前已发布时才失效；
             # 否则多为同名但实为另一部法律（如旧《国家安全法》→《反间谍法》）
             if last.publish and last.publish >= valid_from:

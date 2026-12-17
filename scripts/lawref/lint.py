@@ -89,6 +89,8 @@ def lint_text(path: Path, text: str) -> list[Problem]:
         add(info + 1, "empty-body")
     headings = []
     articles = []
+    # 修改决定、修正案里的章节是引述或重新公布的条文，按惯例不做标题
+    amending = bool(re.search(r"(修改|修正|废止).*决定|修正案", split_stem(path.stem)[0]))
     for n, raw in body:
         line = raw.strip()
         if BAD_CHAR.search(raw):
@@ -108,14 +110,15 @@ def lint_text(path: Path, text: str) -> list[Problem]:
                 add(n, "toc", line)
             if line.startswith("# "):
                 add(n, "title-in-body", line)
-            headings.append((n, norm(title)))
+            headings.append((n, len(line) - len(line.lstrip("#")), norm(title)))
             continue
         if re.fullmatch("目录[：:]?", norm(line)):
             add(n, "toc", line)
         if re.fullmatch("序言", norm(line)):
             add(n, "preface-not-heading", line)
-        if STRUCTURE.match(norm(line)) and len(norm(line)) <= 30 and not re.search("[，。；：]", line):
-            # 修正案引述的「第七节 监察委员会」这类是正文，只提示
+        if (not amending and STRUCTURE.match(norm(line)) and len(norm(line)) <= 30
+                and not re.search("[，。；：]", line)):
+            # 正文里也可能引述「第七节 监察委员会」这类章节名，只提示
             add(n, "structure-not-heading", line, error=False)
         a = ARTICLE.match(line)
         if a and "之" not in line.split()[0]:
@@ -126,12 +129,18 @@ def lint_text(path: Path, text: str) -> list[Problem]:
     for i in inverted_sections(lines):
         add(i + 1, "section-above-chapter", lines[i].strip())
 
-    # 目录漏进正文：同一个标题出现两次，第一次后面紧跟的还是标题
+    # 目录漏进正文：同一个标题出现两次，第一次后面紧跟的还是标题。
+    # 比的是连同上级标题的整条路径：不同章下面各有「第一节 一般规定」不算重复
     seen = {}
-    for n, title in headings:
-        if title in seen:
+    parents: list[tuple[int, str]] = []
+    for n, level, title in headings:
+        while parents and parents[-1][0] >= level:
+            parents.pop()
+        key = (*(t for _, t in parents), title)
+        if key in seen:
             add(n, "duplicate-heading", title, error=False)
-        seen.setdefault(title, n)
+        seen.setdefault(key, n)
+        parents.append((level, title))
 
     if len(articles) >= 3:
         if articles[0][1] != 1:
@@ -356,9 +365,84 @@ def fix_header_line(line: str) -> list[str]:
     return ret or [""]
 
 
-def fix_text(text: str) -> str:
+HEADER_DATE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日")
+# 头部一条的结尾：以这些词结束的行是完整的一条，后面不是断开的续行
+HEADER_EVENT_END = re.compile(r"(通过|修正|修订|批准|公布|发布|颁布|施行|实施|废止|印发|决定|号)[）)]?$")
+PUBLISH_DAY = re.compile(r"^自?(发布|公布)之日起?施行$")
+AMENDING = re.compile(r"(修改|修正|废止).*决定|修正案")
+QUOTES = ("“”", "「」", "《》", "（）")
+
+
+def fix_header_entries(entries: list[str], path: Path | None, body: str) -> list[str]:
+    """头部各条：接上断开的续行、去掉日期里补的 0、「发布之日施行」写成日期，
+    文件名的日期是正文「自…起施行」的日期而头部没有时补一行「…施行」。"""
+    out: list[str] = []
+    for entry in entries:
+        entry = HEADER_DATE.sub(lambda m: f"{m[1]}年{int(m[2])}月{int(m[3])}日", entry)
+        prev = out[-1] if out else ""
+        if (out and not HEADER_DATE.match(entry) and HEADER_DATE.match(prev)
+                and not HEADER_EVENT_END.search(prev)):
+            out[-1] = prev + entry
+            continue
+        if PUBLISH_DAY.match(entry) and (m := HEADER_DATE.match(prev)) and re.search("发布|公布", prev):
+            entry = f"{m[0]} 施行"
+        out.append(entry)
+    date = split_stem(path.stem)[1] if path else None
+    if date and out and not any(re.search(r"\s施行$", e) for e in out):
+        cn = to_cn(date)
+        dates = [d for e in out if (m := HEADER_DATE.match(e))
+                 for d in [f"{m[1]}-{int(m[2]):02d}-{int(m[3]):02d}"]]
+        if (not any(cn in norm(e) for e in out) and dates and date >= max(dates)
+                and re.search(rf"自{cn}起(施行|实施|执行)", norm(body))):
+            out.append(f"{cn} 施行")
+    return out
+
+
+def _balanced(text: str) -> bool:
+    return all(text.count(a) == text.count(b) for a, b in QUOTES)
+
+
+def fix_articles(lines: list[str]) -> list[str]:
+    """正文条文：「第二十 九条」去掉空格，缺「第」的补上，挤进上一行的下一条拆成一段，
+    第二条前面没编号的第一条补上编号。只认紧接着上一条的条号，修改决定不动（里面引述的条号不连续）。"""
+    out: list[str] = []
+    last = 0
+    spaced = re.compile(rf"^第[\s　]*([{CN}][{CN}\s　]*?)[\s　]*条(?=[\s　])")
+    bare = re.compile(rf"^([{CN}]+)条(?=[\s　])")
+    merged = re.compile(rf"(?<=[。；])[\s　]*(?=第([{CN}]+)条[\s　])")
+    for line in lines:
+        if not line.strip() or line.startswith(("#", "|", "<!--")):
+            out.append(line)
+            continue
+        if (m := spaced.match(line)) and re.search(r"[\s　]", m[0][1:]):
+            line = "第" + re.sub(r"[\s　]", "", m[1]) + "条" + line[m.end():]
+        elif (m := bare.match(line)) and cn_to_int(m[1]) == last + 1:
+            line = "第" + line
+        if (a := ARTICLE.match(line)) and "之" not in line.split()[0]:
+            n = cn_to_int(a[1])
+            if n == 2 and last == 0:
+                i = next((i for i in range(len(out) - 1, -1, -1) if out[i].strip()), None)
+                if (i is not None and not out[i].startswith(("#", "|", "<!--", "第"))
+                        and re.match("为|根据|依据", out[i]) and re.search("制定本|特制定", out[i])):
+                    out[i] = "第一条 " + out[i]
+            last = n
+        while True:
+            for m in merged.finditer(line):
+                if cn_to_int(m[1]) == last + 1 and _balanced(line[:m.start()]):
+                    out.extend([line[:m.start()].rstrip(), ""])
+                    line = line[m.end():]
+                    last += 1
+                    break
+            else:
+                break
+        out.append(line)
+    return out
+
+
+def fix_text(text: str, path: Path | None = None) -> str:
     """能按规则修好的格式问题：不可见字符、私用区字符、头部多出的括号、行尾悬空的「根据」、挤在一行的两条头部，
-    以及 fix_tables 能修的表格问题、fix_sections 能修的章节级别。"""
+    断开的头部、日期补的 0、缺的施行日期，正文里挤在一起或编号写错的条文，
+    以及 fix_tables 能修的表格问题、fix_sections 能修的章节级别。path 用来读文件名里的日期。"""
     text = fix_private_use(REMOVABLE_CHAR.sub("", text))
     lines = fix_sections(fix_tables(text.split("\n")))
     text = "\n".join(lines)
@@ -366,15 +450,23 @@ def fix_text(text: str) -> str:
     info = next((i for i, line in enumerate(lines) if line.strip().startswith(INFO_END)), None)
     if first is None or info is None or info <= first:
         return text
+    body = lines[info:]
+    if not AMENDING.search(lines[first]):
+        body = fix_articles(body)
     header = []
+    entries = []
     for line in lines[first + 1:info]:
         if not line.strip():
             header.append(line)
             continue
         fixed = fix_header_line(line)
+        entries.extend(fixed)
         # 头部每条之间空一行
         header.append("\n\n".join(fixed))
-    return "\n".join(lines[:first + 1] + header + lines[info:])
+    fixed_entries = fix_header_entries([e for e in entries if e], path, "\n".join(body))
+    if fixed_entries != [e for e in entries if e]:
+        header = ["", *itertools.chain.from_iterable((e, "") for e in fixed_entries)]
+    return "\n".join(lines[:first + 1] + header + body)
 
 
 def lint_file(path: Path) -> list[Problem]:
@@ -406,7 +498,7 @@ def run(paths: list[Path], dlc: bool = False, show_warnings: bool = False, diff:
                 old = f.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
-            new = fix_text(old)
+            new = fix_text(old, f)
             if new == old:
                 continue
             changed += 1
